@@ -39,6 +39,14 @@ MESSAGES = {
         "zh": "用法: lang zh|en",
         "en": "Usage: lang zh|en",
     },
+    "usage_macro": {
+        "zh": "用法: macro define <名称> <命令>|<命令>... ; macro list ; macro run <名称>",
+        "en": "Usage: macro define <name> <cmd>|<cmd>... ; macro list ; macro run <name>",
+    },
+    "usage_intent": {
+        "zh": "用法: intent <名称> 或 intent list",
+        "en": "Usage: intent <name> or intent list",
+    },
     "lang_set": {
         "zh": "语言已切换为: 中文",
         "en": "Language set to: English",
@@ -52,6 +60,11 @@ MESSAGES = {
             "  sysinfo         显示系统信息\n"
             "  ls|dir [path]   列出目录\n"
             "  exec <prog>     执行外部程序\n"
+            "  macro ...       定义/列出/运行 组合宏\n"
+            "  intent ...      运行/列出 意图模板\n"
+            "  combinators     列出六类组合子\n"
+            "  failure-modes   查看失败模式与兜底策略\n"
+            "  blacklist       查看危险命令黑名单\n"
             "  exit            退出"
         ),
         "en": (
@@ -62,6 +75,11 @@ MESSAGES = {
             "  sysinfo         show system information\n"
             "  ls|dir [path]   list directory\n"
             "  exec <prog>     run an external program\n"
+            "  macro ...       define/list/run combinator macros\n"
+            "  intent ...      run/list intent templates\n"
+            "  combinators     list the six combinator types\n"
+            "  failure-modes   show failure modes and fallbacks\n"
+            "  blacklist       show dangerous-command blacklist\n"
             "  exit            quit"
         ),
     },
@@ -161,6 +179,9 @@ class CliController:
     def __init__(self, adapter: Adapter, lang: str = "zh"):
         self.adapter = adapter
         self.lang = lang if lang in ("zh", "en") else "zh"
+        from control import ControlEngine
+        self.engine = ControlEngine(self.dispatch, self.adapter, lang=self.lang)
+        self.engine.register_defaults()
 
     def t(self, key: str, *args) -> str:
         """按当前语言取消息并格式化。"""
@@ -179,6 +200,7 @@ class CliController:
                 if not args or args[0].lower() not in ("zh", "en"):
                     return self.t("usage_lang")
                 self.lang = args[0].lower()
+                self.engine.lang = self.lang
                 return self.t("lang_set")
             if cmd == "sysinfo":
                 d = self.adapter.sysinfo()
@@ -197,11 +219,94 @@ class CliController:
                     return self.t("usage_exec")
                 rc, out, err = self.adapter.run(args)
                 return "[exit=%d]\n%s%s" % (rc, out, err)
+            if cmd == "combinators":
+                return self._combinators()
+            if cmd == "failure-modes":
+                return self._failure_modes()
+            if cmd == "blacklist":
+                return self._blacklist()
+            if cmd == "macro":
+                return self._macro(args)
+            if cmd == "intent":
+                return self._intent(args)
             if cmd in ("exit", "quit"):
                 return EXIT_MARKER
             return self.t("unknown", cmd)
         except Exception as e:
             return self.t("error", e)
+
+    def _combinators(self) -> str:
+        if self.lang == "zh":
+            return (
+                "六类组合子:\n"
+                "  Sequence  顺序   seq a|b|c\n"
+                "  Pipe      管道   pipe a|b\n"
+                "  Parallel  并行   parallel a|b|c\n"
+                "  Conditional 条件  if <pred> then <cmd> else <cmd>\n"
+                "  Retry     重试   retry <cmd> <times>\n"
+                "  Fallback  回退   fallback <cmd>|<cmd>"
+            )
+        return (
+            "Six combinators:\n"
+            "  Sequence   seq a|b|c\n"
+            "  Pipe       pipe a|b\n"
+            "  Parallel   parallel a|b|c\n"
+            "  Conditional  if <pred> then <cmd> else <cmd>\n"
+            "  Retry      retry <cmd> <times>\n"
+            "  Fallback   fallback <cmd>|<cmd>"
+        )
+
+    def _failure_modes(self) -> str:
+        from control import FAILURE_MODES
+        return "\n".join(
+            "触发: %s\n  一线: %s\n  兜底: %s" % row for row in FAILURE_MODES[self.lang]
+        ) if self.lang == "zh" else "\n".join(
+            "Trigger: %s\n  Fix: %s\n  Fallback: %s" % row for row in FAILURE_MODES[self.lang]
+        )
+
+    def _blacklist(self) -> str:
+        from control import BLACKLIST
+        header = "危险命令黑名单（组合控制层自动拦截）:" if self.lang == "zh" else "Dangerous command blacklist (auto-blocked):"
+        return header + "\n" + "\n".join("  - %s" % reason for _, reason in BLACKLIST)
+
+    def _macro(self, args) -> str:
+        if not args:
+            return self.t("usage_macro")
+        sub = args[0].lower()
+        if sub == "define":
+            if len(args) < 3:
+                return self.t("usage_macro")
+            name, spec = args[1], " ".join(args[2:])
+            node = self.engine.parse_macro(spec)
+            self.engine.define_macro(name, node)
+            return self.engine.t("macro_defined", name, len(spec.split("|")))
+        if sub == "list":
+            names = list(self.engine.macros.keys())
+            header = self.engine.t("macro_list")
+            return header + ("\n  " + "\n  ".join(names) if names else "\n  (empty)")
+        if sub == "run":
+            if len(args) < 2:
+                return self.t("usage_macro")
+            name = args[1]
+            node = self.engine.macros.get(name)
+            if not node:
+                return self.t("macro_not_found", name)
+            r = self.engine.run(node)
+            return r.output or ("OK" if r.ok else "FAIL")
+        return self.t("usage_macro")
+
+    def _intent(self, args) -> str:
+        if not args:
+            return self.t("usage_intent")
+        name = args[0]
+        if name == "list":
+            header = self.engine.t("intent_list")
+            return header + "\n  " + "\n  ".join(sorted(set(self.engine.intents.keys())))
+        node = self.engine.intents.get(name)
+        if not node:
+            return self.t("intent_not_found", name)
+        r = self.engine.run(node)
+        return r.output or ("OK" if r.ok else "FAIL")
 
     def help(self) -> str:
         return MESSAGES["help"][self.lang]
