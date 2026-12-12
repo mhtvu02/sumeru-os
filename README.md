@@ -60,7 +60,8 @@ G:\os\
 │   ├── codeflow.py       专有"代码流"编解码器
 │   ├── bootloader.py     纯 Python 手写 x86 实模式引导扇区
 │   ├── iso9660.py        ISO9660 + El Torito 打包器
-│   └── osctl.py          跨平台 CLI 控制层（中英双语）
+│   ├── osctl.py          跨平台 CLI 控制层（中英双语）
+│   └── control.py        创新组合控制引擎
 ├── build\                中间产物（boot.bin, kernel.stream）
 └── dist\                 可引导镜像（SUMERU.iso, SUMERU.img）
 ```
@@ -87,6 +88,51 @@ sumeru> lang zh      # 切换回中文
 ```
 
 提示、帮助文本与系统信息标签均随所选语言变化。
+
+## 创新组合控制
+
+SUMERU 不止把系统能力映射为命令，更让命令可**组合、复用、条件化、容错编排**。核心是 `src/control.py` 的组合控制引擎，提供六类组合子：
+
+| 组合子 | 语义 | 命令示例 |
+|---|---|---|
+| Sequence 顺序 | 依次执行，全部成功才成功 | `macro define boot os\|sysinfo` |
+| Pipe 管道 | 上一节点输出作为下一节点的 `$PIPE` 变量 | 引擎 API：`engine.pipe("a","b")` |
+| Parallel 并行 | 线程池并发执行，收集全部结果 | 引擎 API：`engine.parallel("os","help")` |
+| Conditional 条件 | 按谓词（如 `os=windows`）选择分支 | 内置意图 `report` |
+| Retry 重试 | 失败后指数退避重试 | 内置意图 `robust_ls` |
+| Fallback 回退 | 主链失败则切换备用链 | 内置意图 `robust_ls` |
+
+内置意图模板（自然语言意图 → 组合控制流）：`inspect`（探查系统）、`report`（平台报告）、`probe`（并发探针）、`robust_ls`（稳健列目录）。
+
+```
+sumeru> combinators        查看六类组合子
+sumeru> macro define probe os|sysinfo
+sumeru> macro run probe
+sumeru> intent list
+sumeru> intent inspect
+```
+
+组合控制引擎内置自检，逐一验证六类组合子：`python build.py selftest`。
+
+### 失败模式与反例黑名单
+
+组合控制层显式编码失败模式与危险动作拦截，遵循"触发条件 → 一线修复 → 仍失败兜底"三段式：
+
+| 触发条件 | 一线修复 | 仍失败兜底 |
+|---|---|---|
+| 原子命令分发抛异常 | `dispatch_atom` 捕获并返回失败 Result | Retry 重试或 Fallback 切换备用链 |
+| Retry 全部尝试失败 | 返回最后一次失败 Result | 上层 Fallback 接管或报告用户 |
+| Fallback 主链失败 | 记录日志并切换备用链 | 备用链仍失败则整体失败 |
+| Parallel 部分节点失败 | 收集全部结果，`all()` 判定整体 | 错误写入 error 字段供定位 |
+
+危险命令在原子命令分发**之前**经 `guard()` 检查点拦截。黑名单：`rm -rf`、`format`、`del /f`、`shutdown`、`mkfs`。
+
+```
+sumeru> failure-modes    查看失败模式与兜底策略
+sumeru> blacklist        查看危险命令黑名单
+```
+
+**不要做的事**（反例）：不要用 `exec` 直接执行黑名单命令绕过 `guard()`；不要在宏中定义无法回退的破坏性链；不要把 `Retry` 用于非幂等操作。这些是刻意排除的反模式，非功能缺失。
 
 ## 引导后交互
 
