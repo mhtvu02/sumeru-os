@@ -99,6 +99,51 @@ The 512-byte boot sector uses symbol keys, language-neutral by design:
 | `c` | clear screen |
 | `q` | halt |
 
+## Innovative Combinatorial Control
+
+SUMERU goes beyond mapping OS capabilities to commands — it makes commands **composable, reusable, conditional and fault-tolerant**. The core is `src/control.py`, a combinator engine with six combinators:
+
+| Combinator | Semantics | Example |
+|---|---|---|
+| Sequence | run in order, all must succeed | `macro define boot os\|sysinfo` |
+| Pipe | feed previous output as `$PIPE` into next | API: `engine.pipe("a","b")` |
+| Parallel | concurrent execution via thread pool | API: `engine.parallel("os","help")` |
+| Conditional | predicate-driven branch (e.g. `os=windows`) | built-in intent `report` |
+| Retry | exponential-backoff retry on failure | built-in intent `robust_ls` |
+| Fallback | switch to alternate chain on primary failure | built-in intent `robust_ls` |
+
+Built-in intent templates (natural-language intent → combinator flow): `inspect`, `report`, `probe`, `robust_ls`.
+
+```
+sumeru> combinators
+sumeru> macro define probe os|sysinfo
+sumeru> macro run probe
+sumeru> intent list
+sumeru> intent inspect
+```
+
+The engine ships a self-test covering all six combinators (`python build.py selftest`).
+
+### Failure Modes and Anti-pattern Blacklist
+
+The control layer explicitly encodes failure modes in a three-part form (trigger → first fix → last-resort fallback), and interposes a `guard()` checkpoint before every atom dispatch:
+
+| Trigger | First fix | Last-resort fallback |
+|---|---|---|
+| Atom dispatch raises | `dispatch_atom` catches, returns failed Result | Retry retries or Fallback switches chain |
+| All Retry attempts fail | return last failure Result | upper Fallback takes over or reports to user |
+| Fallback primary fails | log and switch to alternate | alternate also fails -> overall failure |
+| Parallel partial failure | collect all, `all()` decides | errors written to error field |
+
+Dangerous commands are blocked at the checkpoint. Blacklist: `rm -rf`, `format`, `del /f`, `shutdown`, `mkfs`.
+
+```
+sumeru> failure-modes
+sumeru> blacklist
+```
+
+**What NOT to do** (anti-patterns): do not use `exec` to bypass `guard()` with a blacklisted command; do not define non-recoverable destructive chains in macros; do not apply `Retry` to non-idempotent operations. These are deliberate exclusions, not missing features.
+
 A note on Chinese text at boot time: BIOS text mode carries no Chinese font by default, and a 512-byte sector cannot embed a glyph set. Rendering Chinese there would require switching to graphics mode and loading a font — beyond the minimal-kernel boundary. This is a deliberate design limit, not an oversight.
 
 ## Technical Boundaries (objective)
