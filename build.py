@@ -141,7 +141,14 @@ def verify(detail=False):
 def selftest():
     ok = codeflow.self_test(config.CODEFLOW_KEY)
     print("[OK] codeflow selftest passed" if ok else "[FAIL] codeflow selftest failed")
-    return ok
+    from control import ControlEngine
+    stub_adapter = type("StubAdapter", (), {"name": "stub"})()
+    checks = ControlEngine(lambda c: "OK", stub_adapter).self_test()
+    for name, passed in checks:
+        print("  %-12s %s" % (name, "PASS" if passed else "FAIL"))
+    combo_ok = all(passed for _, passed in checks)
+    print("[OK] combinator selftest passed" if combo_ok else "[FAIL] combinator selftest failed")
+    return ok and combo_ok
 
 
 def main():
