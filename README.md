@@ -1,5 +1,7 @@
 # SUMERU（须弥）OS
 
+中文版 · [English](README_EN.md)
+
 > 须弥纳芥子 —— 以极小内核，承载智能时代的计算想象。
 
 SUMERU 是一个**零外部依赖、可引导、可交互**的最小操作系统原型。整套引导内核精确为 512 字节，光盘镜像 50 KB；源码以专有"代码流"编码存储，仅持密钥者可读。本项目同时是一份关于"AI 时代操作系统应当是什么"的可执行思考。
@@ -50,14 +52,15 @@ SUMERU 的 512 字节引导核与 50 KB 镜像，是对这一主张的最小验�
 
 ```
 G:\os\
-├── README.md             本文档
+├── README.md             本文档（中文）
+├── README_EN.md          英文版文档
 ├── build.py              构建 / 校验 / 自检 / 控制层入口
 ├── src\
 │   ├── config.py         系统身份、版本、代码流密钥
 │   ├── codeflow.py       专有"代码流"编解码器
 │   ├── bootloader.py     纯 Python 手写 x86 实模式引导扇区
 │   ├── iso9660.py        ISO9660 + El Torito 打包器
-│   └── osctl.py          跨平台 CLI 控制层
+│   └── osctl.py          跨平台 CLI 控制层（中英双语）
 ├── build\                中间产物（boot.bin, kernel.stream）
 └── dist\                 可引导镜像（SUMERU.iso, SUMERU.img）
 ```
@@ -73,7 +76,21 @@ python build.py ctl         # 进入 CLI 控制层
 
 引导镜像 `dist\SUMERU.img`（512 字节）可直接写入 U 盘主引导扇区。光盘镜像 `dist\SUMERU.iso` 为 El Torito no-emulation 格式，可用于虚拟机或刻录。
 
+## 中英文双语
+
+CLI 控制层支持运行时切换语言：
+
+```
+sumeru> help
+sumeru> lang en      # 切换到英文
+sumeru> lang zh      # 切换回中文
+```
+
+提示、帮助文本与系统信息标签均随所选语言变化。
+
 ## 引导后交互
+
+引导扇区使用符号化单键命令，天然与语言无关：
 
 | 按键 | 功能 |
 |---|---|
@@ -81,6 +98,8 @@ python build.py ctl         # 进入 CLI 控制层
 | `v` | 版本与内核信息 |
 | `c` | 清屏 |
 | `q` | 停机 |
+
+关于引导阶段的中文：BIOS 文本模式默认不含中文字库，512 字节扇区亦无法内嵌字模；渲染中文需切换图形模式并加载字库，超出最小内核边界。这是有意的设计取舍，而非疏漏。
 
 ## 技术边界（客观说明）
 
