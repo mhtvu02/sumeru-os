@@ -2,6 +2,13 @@
 build/
 dist/
 
+# 内部测试迭代产物（达尔文评估 / 基线备份 / 成果卡片）—— 永不发布
+.darwin/
+*.before
+*-card.png
+results.tsv
+test-prompts.json
+
 # Python 缓存
 __pycache__/
 *.pyc
