@@ -1,4 +1,4 @@
-"""SUMERU CLI Bridge - 跨平台 CLI 控制层.
+"""SUMERU CLI Bridge - 跨平台 CLI 控制层（中英文双语）.
 
 目标：把"任一操作系统"的本地能力统一抽象为一套 CLI 命令。
 实现方式：运行时探测宿主平台，通过适配器把统一命令映射到各平台原生实现。
@@ -6,13 +6,85 @@
 支持的宿主：Windows / Linux / macOS。
 设计上把"被控系统"封装为 Adapter，上层命令与平台无关，
 因此新增平台只需增加一个 Adapter，无需改动命令层。
+
+语言：默认中文，可用 `lang en` / `lang zh` 在运行时切换。
 """
 
 import os
 import platform
-import shutil
 import subprocess
 import sys
+
+EXIT_MARKER = "__EXIT__"
+
+# 双语消息表：所有面向用户的文本集中于此
+MESSAGES = {
+    "title": {"zh": "SUMERU CLI 控制层", "en": "SUMERU CLI CONTROL LAYER"},
+    "hint": {"zh": "输入 help 查看命令，exit 退出。", "en": "Type help for commands, exit to quit."},
+    "bye": {"zh": "再见。", "en": "Bye."},
+    "unknown": {
+        "zh": "未知命令: %s（输入 help 查看帮助）",
+        "en": "Unknown command: %s (try 'help')",
+    },
+    "error": {"zh": "错误: %s", "en": "Error: %s"},
+    "os": {
+        "zh": "检测到平台适配器: %s",
+        "en": "Detected platform adapter: %s",
+    },
+    "usage_exec": {
+        "zh": "用法: exec <程序> [参数...]",
+        "en": "Usage: exec <program> [args...]",
+    },
+    "usage_lang": {
+        "zh": "用法: lang zh|en",
+        "en": "Usage: lang zh|en",
+    },
+    "lang_set": {
+        "zh": "语言已切换为: 中文",
+        "en": "Language set to: English",
+    },
+    "help": {
+        "zh": (
+            "SUMERU CLI 控制层\n"
+            "  help            显示帮助\n"
+            "  lang zh|en      切换语言（中文/English）\n"
+            "  os              显示当前平台适配器\n"
+            "  sysinfo         显示系统信息\n"
+            "  ls|dir [path]   列出目录\n"
+            "  exec <prog>     执行外部程序\n"
+            "  exit            退出"
+        ),
+        "en": (
+            "SUMERU CLI CONTROL LAYER\n"
+            "  help            show this help\n"
+            "  lang zh|en      switch language (Chinese/English)\n"
+            "  os              show current platform adapter\n"
+            "  sysinfo         show system information\n"
+            "  ls|dir [path]   list directory\n"
+            "  exec <prog>     run an external program\n"
+            "  exit            quit"
+        ),
+    },
+}
+
+SYSINFO_LABELS = {
+    "zh": {
+        "platform": "平台",
+        "platform_detail": "平台详情",
+        "machine": "架构",
+        "python": "Python 版本",
+        "cpu_count": "CPU 核心数",
+        "os_release": "系统版本",
+    },
+    "en": {
+        "platform": "Platform",
+        "platform_detail": "Platform detail",
+        "machine": "Machine",
+        "python": "Python",
+        "cpu_count": "CPU count",
+        "os_release": "OS release",
+    },
+}
 
 
 def detect_platform() -> str:
@@ -43,12 +115,10 @@ class Adapter:
         }
 
     def list_dir(self, path="."):
-        import os as _os
-        return sorted(_os.listdir(path))[:50]
+        return sorted(os.listdir(path))[:50]
 
     def run(self, argv):
-        import subprocess as sp
-        p = sp.run(argv, capture_output=True, text=True, errors="replace", timeout=30)
+        p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30)
         return p.returncode, (p.stdout or ""), (p.stderr or "")
 
 
@@ -86,10 +156,16 @@ def detect_adapter() -> Adapter:
 
 
 class CliController:
-    """统一 CLI 控制层：把宿主 OS 映射为一组与平台无关的命令。"""
+    """统一 CLI 控制层：把宿主 OS 映射为一组与平台无关的命令（双语）。"""
 
-    def __init__(self, adapter: Adapter):
+    def __init__(self, adapter: Adapter, lang: str = "zh"):
         self.adapter = adapter
+        self.lang = lang if lang in ("zh", "en") else "zh"
+
+    def t(self, key: str, *args) -> str:
+        """按当前语言取消息并格式化。"""
+        template = MESSAGES[key][self.lang]
+        return template % args if args else template
 
     def dispatch(self, line: str) -> str:
         parts = line.strip().split()
@@ -98,54 +174,54 @@ class CliController:
         cmd, args = parts[0].lower(), parts[1:]
         try:
             if cmd in ("help", "?"):
-                return self._help()
+                return MESSAGES["help"][self.lang]
+            if cmd == "lang":
+                if not args or args[0].lower() not in ("zh", "en"):
+                    return self.t("usage_lang")
+                self.lang = args[0].lower()
+                return self.t("lang_set")
             if cmd == "sysinfo":
                 d = self.adapter.sysinfo()
-                return "\n".join("%-14s %s" % (k + ":", v) for k, v in d.items())
+                labels = SYSINFO_LABELS[self.lang]
+                width = max(len(labels.get(k, k)) for k in d) + 2
+                return "\n".join(
+                    "%-*s %s" % (width, labels.get(k, k) + ":", v) for k, v in d.items()
+                )
             if cmd == "os":
-                return "detected platform adapter: %s" % self.adapter.name
+                return self.t("os", self.adapter.name)
             if cmd in ("ls", "dir"):
                 path = args[0] if args else "."
                 return "\n".join(self.adapter.list_dir(path))
             if cmd == "exec":
                 if not args:
-                    return "usage: exec <program> [args...]"
+                    return self.t("usage_exec")
                 rc, out, err = self.adapter.run(args)
                 return "[exit=%d]\n%s%s" % (rc, out, err)
             if cmd in ("exit", "quit"):
-                return "__EXIT__"
-            return "unknown command: %s (try 'help')" % cmd
+                return EXIT_MARKER
+            return self.t("unknown", cmd)
         except Exception as e:
-            return "error: %s" % e
+            return self.t("error", e)
 
-    @staticmethod
-    def _help():
-        return (
-            "SUMERU CLI CONTROL LAYER\n"
-            "  help            显示帮助\n"
-            "  os              显示当前平台适配器\n"
-            "  sysinfo         显示系统信息\n"
-            "  ls|dir [path]   列出目录\n"
-            "  exec <prog>     执行外部程序\n"
-            "  exit            退出"
-        )
+    def help(self) -> str:
+        return MESSAGES["help"][self.lang]
 
 
-def interactive():
-    ctrl = CliController(detect_adapter())
-    print("SUMERU CLI CONTROL LAYER  (platform=%s)" % ctrl.adapter.name)
-    print("输入 help 查看命令，exit 退出。")
+def interactive(lang: str = "zh"):
+    ctrl = CliController(detect_adapter(), lang)
+    print("%s  (platform=%s)" % (ctrl.t("title"), ctrl.adapter.name))
+    print(ctrl.t("hint"))
     while True:
         try:
             line = input("sumeru> ")
         except (EOFError, KeyboardInterrupt):
             break
         out = ctrl.dispatch(line)
-        if out == "__EXIT__":
+        if out == EXIT_MARKER:
             break
         if out:
             print(out)
-    print("bye.")
+    print(ctrl.t("bye"))
 
 
 if __name__ == "__main__":
