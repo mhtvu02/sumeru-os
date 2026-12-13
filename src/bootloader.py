@@ -196,7 +196,7 @@ def build_boot_sector() -> bytes:
     a.emit(0xC3)                       # ret
 
     # ---- 数据区 ----
-    _cstr(a, "banner", "%s OS %s - MINIMAL KERNEL READY\r\n" % (OS_NAME, OS_VERSION))
+    _cstr(a, "banner", "%s OS %s - MOSS ONLINE\r\nresident intelligence kernel ready\r\n" % (OS_NAME, OS_VERSION))
     _cstr(a, "prompt", "sumeru>")
     _cstr(a, "help", "CMD: h=help v=ver c=clear q=halt\r\n")
     _cstr(a, "ver", "%s %s / codeflow kernel\r\n" % (OS_NAME, OS_VERSION))

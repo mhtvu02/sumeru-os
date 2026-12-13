@@ -1,13 +1,16 @@
 """SUMERU OS 构建入口 (零外部依赖).
 
 用法：
-  python build.py build     构建 boot.bin / kernel.stream / SUMERU.iso / SUMERU.img
-  python build.py verify    仅校验已有产物
-  python build.py selftest  运行代码流自检
-  python build.py ctl       进入跨平台 CLI 控制层
+  python build.py build       构建 boot.bin / kernel.stream / SUMERU.iso / SUMERU.img
+  python build.py verify      仅校验已有产物
+  python build.py selftest    运行代码流 + 组合引擎 + Agent 自检
+  python build.py ctl [zh|en] 进入跨平台 CLI 控制层（交互 REPL）
+  python build.py rebuild     清理后重新构建
+  python build.py clean       清理 build/ 与 dist/
 """
 
 import os
+import shutil
 import struct
 import sys
 
@@ -17,7 +20,7 @@ import config
 import codeflow
 import bootloader
 import iso9660
-from osctl import CliController, detect_adapter
+from osctl import CliController, detect_adapter, interactive
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, "build")
@@ -86,6 +89,9 @@ def build():
 def verify(detail=False):
     boot_path = os.path.join(BUILD, "boot.bin")
     iso_path = os.path.join(DIST, config.ISO_NAME)
+    if not os.path.exists(boot_path) or not os.path.exists(iso_path):
+        print("[SKIP] 产物不存在，请先运行 build（boot.bin / %s 缺失）" % config.ISO_NAME)
+        return False
     errs = []
 
     sector = open(boot_path, "rb").read()
@@ -148,7 +154,79 @@ def selftest():
         print("  %-12s %s" % (name, "PASS" if passed else "FAIL"))
     combo_ok = all(passed for _, passed in checks)
     print("[OK] combinator selftest passed" if combo_ok else "[FAIL] combinator selftest failed")
-    return ok and combo_ok
+
+    # Agent 模型自检：注册表 / 能力边界 / 委托链 / 审计持久化往返
+    a_ok = True
+    try:
+        from agent import reset_registry, register_agent, get_agent, AuditLog
+        reset_registry()
+        a_ok &= get_agent("user").allows("exec")
+        a_ok &= not get_agent("guest").allows("exec")
+        register_agent("sub", "worker", ["ls"], delegate_of="agent")
+        a_ok &= get_agent("sub").delegation_chain() == ["agent", "sub"]
+        p = os.path.join(BUILD, "selftest.audit.log")
+        if os.path.exists(p):
+            os.remove(p)
+        AuditLog(path=p).record("sub", "ls .", True, delegation=["agent", "sub"])
+        a_ok &= AuditLog(path=p).recent(1)[0]["cmd"] == "ls ."
+        if os.path.exists(p):
+            os.remove(p)
+        print("  %-12s %s" % ("agent", "PASS" if a_ok else "FAIL"))
+    except Exception as e:
+        a_ok = False
+        print("  %-12s FAIL (%s)" % ("agent", e))
+    print("[OK] agent selftest passed" if a_ok else "[FAIL] agent selftest failed")
+
+    # MOSS 自检：NL 意图路由 / 自主规划 / 嗓音 / 常驻主体
+    m_ok = True
+    try:
+        from moss import self_test as moss_self_test
+        from agent import reset_registry, get_agent
+        reset_registry()
+        for name, passed in moss_self_test():
+            print("  %-12s %s" % (name, "PASS" if passed else "FAIL"))
+            m_ok &= passed
+        moss_agent_ok = get_agent("moss") is not None and not get_agent("moss").allows("exec")
+        m_ok &= moss_agent_ok
+        print("  %-12s %s" % ("moss_agent", "PASS" if moss_agent_ok else "FAIL"))
+    except Exception as e:
+        m_ok = False
+        print("  %-12s FAIL (%s)" % ("moss", e))
+    print("[OK] moss selftest passed" if m_ok else "[FAIL] moss selftest failed")
+
+    # Free-LLM Router 自检：配置往返 / 环境覆盖 / 未配置拒绝 / 密钥脱敏（不联网）
+    l_ok = True
+    try:
+        from llm_router import self_test as llm_self_test
+        from agent import reset_registry, get_agent
+        reset_registry()
+        for name, passed in llm_self_test():
+            print("  %-22s %s" % (name, "PASS" if passed else "FAIL"))
+            l_ok &= passed
+        # moss 主体应获得 llm 能力，guest 不应
+        moss_llm_ok = get_agent("moss").allows("llm")
+        guest_no_llm = not get_agent("guest").allows("llm")
+        l_ok &= moss_llm_ok and guest_no_llm
+        print("  %-22s %s" % ("moss_allows_llm", "PASS" if moss_llm_ok else "FAIL"))
+        print("  %-22s %s" % ("guest_no_llm", "PASS" if guest_no_llm else "FAIL"))
+    except Exception as e:
+        l_ok = False
+        print("  %-22s FAIL (%s)" % ("llm", e))
+    print("[OK] llm selftest passed" if l_ok else "[FAIL] llm selftest failed")
+    return ok and combo_ok and a_ok and m_ok and l_ok
+
+
+def clean():
+    for d in (BUILD, DIST):
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+            print("[OK] removed", d)
+    print("[OK] clean complete")
+
+
+def rebuild():
+    clean()
+    build()
 
 
 def main():
@@ -163,7 +241,12 @@ def main():
     elif cmd == "selftest":
         selftest()
     elif cmd == "ctl":
-        print(CliController(detect_adapter()).dispatch("help"))
+        lang = sys.argv[2] if len(sys.argv) > 2 else "zh"
+        interactive(lang if lang in ("zh", "en") else "zh")
+    elif cmd == "clean":
+        clean()
+    elif cmd == "rebuild":
+        rebuild()
     else:
         print("unknown command:", cmd)
 

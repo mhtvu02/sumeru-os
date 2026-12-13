@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 MSG = {
     "zh": {
         "unknown_node": "未知控制节点类型: %s",
+        "cap_denied": "主体 %s 无权执行命令: %s（输入 capabilities 查看权限）",
         "macro_not_found": "宏未定义: %s",
         "macro_defined": "宏已定义: %s (%d 个节点)",
         "intent_not_found": "意图模板未定义: %s",
@@ -50,6 +51,7 @@ MSG = {
     },
     "en": {
         "unknown_node": "Unknown control node type: %s",
+        "cap_denied": "subject %s is not allowed to run: %s (type 'capabilities' to view permissions)",
         "macro_not_found": "Macro not defined: %s",
         "macro_defined": "Macro defined: %s (%d nodes)",
         "intent_not_found": "Intent template not defined: %s",
@@ -83,6 +85,8 @@ FAILURE_MODES = {
         ("Parallel 部分节点失败", "收集全部结果，all() 判定整体", "失败节点错误写入 error 字段供定位"),
         ("宏引用不存在", "返回 macro_not_found 提示", "macro list 列出可用宏供选择"),
         ("变量 $name 未定义", "替换为原字面量，不抛异常", "由命令层按未知命令处理"),
+        ("主体能力越界", "capability 检查拒绝执行并返回 cap_denied", "切换到有权主体，或用 capabilities 查看权限"),
+        ("exec 绕过 guard", "所有动作统一经 dispatch_atom choke point", "exec 同样受黑名单与能力边界拦截"),
     ],
     "en": [
         ("Atom dispatch raises", "dispatch_atom catches and returns Result(ok=False)", "Retry retries or Fallback switches to alternate"),
@@ -231,7 +235,7 @@ class Conditional(Node):
         pred = self.predicate
         for k, v in variables.items():
             pred = pred.replace("$" + k, str(v))
-        truthy = engine.eval_predicate(pred)
+        truthy = engine.eval_predicate(pred, pipe=variables.get("PIPE", ""))
         engine.log(MSG[engine.lang]["pred_true"] if truthy else MSG[engine.lang]["pred_false"])
         node = self.then_node if truthy else self.else_node
         if node is None:
@@ -287,7 +291,8 @@ class Fallback(Node):
 class ControlEngine:
     """组合控制执行器。持有原子命令分发器与平台信息。"""
 
-    def __init__(self, dispatcher, platform_adapter, lang="zh", verbose=False):
+    def __init__(self, dispatcher, platform_adapter, lang="zh", verbose=False,
+                 agent=None, audit=None):
         self.dispatcher = dispatcher          # callable(str) -> str
         self.adapter = platform_adapter
         self.lang = lang
@@ -295,6 +300,15 @@ class ControlEngine:
         self.macros = {}                       # name -> Node
         self.intents = {}                      # name -> Node
         self.logs = []
+        self.agent = agent                     # 当前执行主体（Agent 或 None=全权）
+        self.audit = audit                     # AuditLog 或 None
+
+    def set_agent(self, agent):
+        self.agent = agent
+
+    def _verb_of(self, cmd):
+        parts = cmd.strip().split()
+        return parts[0].lower() if parts else ""
 
     def t(self, key, *args):
         return MSG[self.lang][key] % args if args else MSG[self.lang][key]
@@ -305,22 +319,55 @@ class ControlEngine:
             print("[control] " + msg)
 
     def dispatch_atom(self, cmd):
-        """执行原子命令，把 controller 的字符串输出包装为 Result。"""
+        """执行原子命令的统一 choke point：guard → 能力边界 → 分发 → 审计。
+
+        所有受管控动作（含 exec）都必须经过此处，确保黑名单与能力模型不可绕过。
+        """
+        chain = self.agent.delegation_chain() if self.agent else []
+        agent_name = self.agent.name if self.agent else "user"
+
+        # 1) 安全检查点：黑名单拦截
         blocked, reason = guard(cmd, self.lang)
         if blocked:
             self.log(reason)
+            if self.audit:
+                self.audit.record(agent_name, cmd, False, reason, delegation=chain)
             return Result(False, "", reason)
+
+        # 2) 能力边界：当前主体是否允许该命令动词
+        verb = self._verb_of(cmd)
+        if self.agent is not None and verb and not self.agent.allows(verb):
+            deny_note = "denied: capability" if self.lang == "en" else "拦截: 越权"
+            reason = self.t("cap_denied", agent_name, verb)
+            self.log(reason)
+            if self.audit:
+                self.audit.record(agent_name, cmd, False, deny_note, delegation=chain)
+            return Result(False, "", reason)
+
+        # 3) 分发执行
         try:
             out = self.dispatcher(cmd)
             if out == "__EXIT__":
+                if self.audit:
+                    self.audit.record(agent_name, cmd, True, "exit", delegation=chain)
                 return Result(True, "(exit)")
-            ok = not out.startswith("unknown command:") and not out.startswith("未知命令:")
+            low = (out or "").lower()
+            ok = not (low.startswith("unknown command") or low.startswith("未知命令"))
+            if self.audit:
+                self.audit.record(agent_name, cmd, ok, "" if ok else "unknown", delegation=chain)
             return Result(ok, out or "(empty)", "" if ok else out)
         except Exception as e:
+            if self.audit:
+                self.audit.record(agent_name, cmd, False, "exception: %s" % e, delegation=chain)
             return Result(False, "", str(e))
 
-    def eval_predicate(self, pred):
-        """求值简单谓词：支持 os=<name>、contains=<s>、always/never。"""
+    def eval_predicate(self, pred, pipe=""):
+        """求值谓词。pipe 为管道上游输出（$PIPE），供 contains / pipe_* 使用。
+
+        支持：always / never / os=<name> / not_os=<name> /
+              contains=<s>（s 出现在 $PIPE 中） /
+              pipe_empty / pipe_nonempty
+        """
         p = pred.strip()
         if p == "always":
             return True
@@ -328,8 +375,14 @@ class ControlEngine:
             return False
         if p.startswith("os="):
             return getattr(self.adapter, "name", "generic") == p[3:].strip()
+        if p.startswith("not_os="):
+            return getattr(self.adapter, "name", "generic") != p[7:].strip()
         if p.startswith("contains="):
-            return bool(p[9:].strip())
+            return p[9:].strip() in (pipe or "")
+        if p == "pipe_empty":
+            return not (pipe or "").strip()
+        if p == "pipe_nonempty":
+            return bool((pipe or "").strip())
         return bool(p)
 
     def define_macro(self, name, node):
@@ -373,9 +426,55 @@ class ControlEngine:
         return Fallback(p, a)
 
     def parse_macro(self, spec):
-        """用 | 分隔的原子命令构造顺序链。"""
-        parts = [p.strip() for p in spec.split("|") if p.strip()]
-        return self.seq(*parts)
+        """把宏规格解析为组合节点。支持全部六类组合子的 CLI DSL：
+
+          seq a|b|c            顺序（默认；裸 a|b 等价于 seq）
+          pipe a|b             管道：上一节点输出注入下一节点的 $PIPE
+          parallel a|b|c       并行：线程池并发
+          if PRED then A [else B]   条件分支
+          retry CMD [N]        失败重试 N 次（默认 3）
+          fallback A|B         主链 A 失败则走备用链 B
+        """
+        spec = spec.strip()
+        tokens = spec.split(None, 1)
+        head = tokens[0].lower() if tokens else ""
+        rest = tokens[1] if len(tokens) > 1 else ""
+
+        def _split_pipes(s):
+            return [p.strip() for p in s.split("|") if p.strip()]
+
+        if head == "seq":
+            return self.seq(*_split_pipes(rest))
+        if head == "pipe":
+            return self.pipe(*_split_pipes(rest))
+        if head in ("parallel", "par"):
+            return self.parallel(*_split_pipes(rest))
+        if head == "if":
+            m = re.match(r"^(.+?)\s+then\s+(.+?)(?:\s+else\s+(.+))?$",
+                         rest, re.IGNORECASE)
+            if not m:
+                return self.atom(rest)
+            pred = m.group(1).strip()
+            then_cmd = m.group(2).strip()
+            else_cmd = m.group(3).strip() if m.group(3) else None
+            return self.conditional(pred, then_cmd, else_cmd)
+        if head == "retry":
+            parts = rest.split()
+            if not parts:
+                return self.atom(rest)
+            if parts[-1].isdigit():
+                times = int(parts[-1])
+                cmd = " ".join(parts[:-1])
+            else:
+                times, cmd = 3, rest
+            return self.retry(cmd, times=times)
+        if head in ("fallback", "fb"):
+            sides = [p.strip() for p in rest.split("|", 1) if p.strip()]
+            if len(sides) == 2:
+                return self.fallback(sides[0], sides[1])
+            return self.atom(rest)
+        # 默认：裸 spec 按 | 切分为顺序链（向后兼容）
+        return self.seq(*_split_pipes(spec))
 
     def register_defaults(self):
         """注册内置意图模板：把自然语言意图映射为组合控制流。"""
@@ -425,4 +524,43 @@ class ControlEngine:
         me = ControlEngine(mixed, type("A", (), {"name": "windows"})(), lang="en")
         fr = me.run(me.fallback("x", "os"))
         checks.append(("fallback", fr.ok and "OK:os" in fr.output))
+
+        # 验证 $PIPE 传播：第二节点收到第一节点输出
+        def pipe_dispatch(cmd):
+            calls.append(cmd)
+            return "OUT:" + cmd
+        pe = ControlEngine(pipe_dispatch, type("A", (), {"name": "windows"})(), lang="en")
+        pr = pe.run(pe.pipe("first", "echo $PIPE"))
+        checks.append(("pipe_var", pr.ok and "OUT:echo OUT:first" in pr.output))
+
+        # 验证 guard 在分发前拦截黑名单命令
+        blocked_calls = []
+        def g_dispatch(cmd):
+            blocked_calls.append(cmd)
+            return "OK:" + cmd
+        ge = ControlEngine(g_dispatch, type("A", (), {"name": "windows"})(), lang="en")
+        gr = ge.dispatch_atom("rm -rf /tmp")
+        checks.append(("guard", not gr.ok and not blocked_calls))
+
+        # 验证能力边界：非全权主体被拒绝
+        try:
+            from agent import Agent, AuditLog
+            subj = Agent("guest", "untrusted", ["help"])
+            cap_calls = []
+            def cap_dispatch(cmd):
+                cap_calls.append(cmd)
+                return "OK:" + cmd
+            ce = ControlEngine(cap_dispatch, type("A", (), {"name": "windows"})(),
+                               lang="en", agent=subj, audit=AuditLog(path=None))
+            cr = ce.dispatch_atom("exec rm x")
+            checks.append(("capability", not cr.ok and not cap_calls))
+        except Exception as ex:
+            checks.append(("capability", False))
+
+        # 验证 CLI DSL 能解析全部六类组合子
+        de = ControlEngine(lambda c: "OK:" + c, type("A", (), {"name": "windows"})(), lang="en")
+        dsl_ok = all(isinstance(de.parse_macro(s).run(de, {"vars": {}, "engine": de}), Result)
+                     for s in ["seq a|b", "pipe a|b", "parallel a|b",
+                               "if os=windows then a else b", "retry a 2", "fallback a|b"])
+        checks.append(("dsl_parse", dsl_ok))
         return checks

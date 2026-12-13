@@ -14,6 +14,7 @@ import os
 import platform
 import subprocess
 import sys
+import time
 
 EXIT_MARKER = "__EXIT__"
 
@@ -47,6 +48,32 @@ MESSAGES = {
         "zh": "用法: intent <名称> 或 intent list",
         "en": "Usage: intent <name> or intent list",
     },
+    "usage_agent": {
+        "zh": "用法: agent | agent list | agent switch <名称> | agent create <名称> <角色> <all|动词,...> [delegate <父主体>]",
+        "en": "Usage: agent | agent list | agent switch <name> | agent create <name> <role> <all|verbs,...> [delegate <parent>]",
+    },
+    "agent_switched": {"zh": "已切换到主体: %s", "en": "Switched to subject: %s"},
+    "agent_not_found": {"zh": "主体不存在: %s", "en": "Subject not found: %s"},
+    "agent_created": {"zh": "已注册主体: %s (角色=%s)", "en": "Registered subject: %s (role=%s)"},
+    "agent_list_title": {"zh": "已注册主体（当前=%s）:", "en": "Registered subjects (current=%s):"},
+    "capabilities_title": {"zh": "当前主体 %s 可执行的命令:", "en": "Commands allowed for subject %s:"},
+    "capabilities_all": {"zh": "ALL（全权）", "en": "ALL (full privileges)"},
+    "audit_title": {"zh": "审计日志（最近 %d 条）:", "en": "Audit log (last %d):"},
+    "usage_moss": {
+        "zh": "用法: moss <问题>   （如 moss 你是谁 / moss 现在几点）",
+        "en": "Usage: moss <question>   (e.g. moss who are you / moss what time)",
+    },
+    "usage_mission": {
+        "zh": "用法: mission <目标>   （如 mission 全面检查系统）",
+        "en": "Usage: mission <goal>   (e.g. mission do a full system check)",
+    },
+    "usage_llm": {
+        "zh": "用法: llm | llm providers | llm set provider|model|key|base_url|timeout|header <值> | llm unset header <k> | llm test | llm ask <问题> | llm reset",
+        "en": "Usage: llm | llm providers | llm set provider|model|key|base_url|timeout|header <v> | llm unset header <k> | llm test | llm ask <q> | llm reset",
+    },
+    "llm_set_ok": {"zh": "已设置: %s = %s", "en": "Set: %s = %s"},
+    "llm_reset_ok": {"zh": "已重置 LLM 配置（环境变量仍生效）。", "en": "LLM config reset (env vars still apply)."},
+    "llm_unknown_provider": {"zh": "未知 provider: %s（输入 llm providers 查看支持列表）", "en": "Unknown provider: %s (type 'llm providers' for the list)"},
     "lang_set": {
         "zh": "语言已切换为: 中文",
         "en": "Language set to: English",
@@ -65,7 +92,16 @@ MESSAGES = {
             "  combinators     列出六类组合子\n"
             "  failure-modes   查看失败模式与兜底策略\n"
             "  blacklist       查看危险命令黑名单\n"
-            "  exit            退出"
+            "  agent ...       主体身份 / 切换 / 注册（Agent 一等公民）\n"
+            "  audit [n]       查看审计日志（默认最近 20 条）\n"
+            "  capabilities    查看当前主体的可执行命令\n"
+            "  moss <问>       与 MOSS 对话（人格 / 时间 / 能力）\n"
+            "  mission <目标>  让 MOSS 分解目标并自主编排执行\n"
+            "  status          MOSS 态势汇总（平台/主体/审计）\n"
+            "  llm ...         Free-LLM 多厂商接入路由（配置/测试/提问，密钥脱敏）\n"
+            "  exit            退出\n"
+            "  ───────────────\n"
+            "  也可直接用自然语言，MOSS 会理解你的意图（如『帮我看看系统信息』）"
         ),
         "en": (
             "SUMERU CLI CONTROL LAYER\n"
@@ -80,7 +116,16 @@ MESSAGES = {
             "  combinators     list the six combinator types\n"
             "  failure-modes   show failure modes and fallbacks\n"
             "  blacklist       show dangerous-command blacklist\n"
-            "  exit            quit"
+            "  agent ...       subject identity / switch / register (agents first-class)\n"
+            "  audit [n]       view audit log (last 20 by default)\n"
+            "  capabilities    view commands the current subject may run\n"
+            "  moss <q>        talk to MOSS (identity / time / capabilities)\n"
+            "  mission <goal>  let MOSS decompose a goal and orchestrate execution\n"
+            "  status          MOSS situational summary (platform/subject/audit)\n"
+            "  llm ...         Free-LLM multi-provider router (config/test/ask, key masked)\n"
+            "  exit            quit\n"
+            "  ---------------\n"
+            "  You may also type plain natural language; MOSS will interpret your intent"
         ),
     },
 }
@@ -122,6 +167,7 @@ class Adapter:
     def __init__(self):
         self.name = "generic"
         self.os_name = platform.platform()
+        self.shell = None  # 子类可设为 ["cmd","/c"] 等，内建命令需经 shell
 
     def sysinfo(self):
         return {
@@ -136,6 +182,7 @@ class Adapter:
         return sorted(os.listdir(path))[:50]
 
     def run(self, argv):
+        argv = list((self.shell or []) + list(argv))
         p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=30)
         return p.returncode, (p.stdout or ""), (p.stderr or "")
 
@@ -176,11 +223,20 @@ def detect_adapter() -> Adapter:
 class CliController:
     """统一 CLI 控制层：把宿主 OS 映射为一组与平台无关的命令（双语）。"""
 
-    def __init__(self, adapter: Adapter, lang: str = "zh"):
+    def __init__(self, adapter: Adapter, lang: str = "zh", audit_path: str = None):
         self.adapter = adapter
         self.lang = lang if lang in ("zh", "en") else "zh"
         from control import ControlEngine
-        self.engine = ControlEngine(self.dispatch, self.adapter, lang=self.lang)
+        from agent import get_agent, AuditLog
+        if audit_path is None:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            audit_path = os.path.join(root, "build", "audit.log")
+        self.audit = AuditLog(path=audit_path)
+        self.current_agent_name = "user"
+        # 引擎的分发器是 _execute（叶子执行器），所有动作统一经 choke point：
+        # guard 黑名单 → 能力边界 → 执行 → 审计，确保 exec 等无法绕过安全检查。
+        self.engine = ControlEngine(self._execute, self.adapter, lang=self.lang,
+                                    agent=get_agent("user"), audit=self.audit)
         self.engine.register_defaults()
 
     def t(self, key: str, *args) -> str:
@@ -189,11 +245,14 @@ class CliController:
         return template % args if args else template
 
     def dispatch(self, line: str) -> str:
+        """顶层入口：处理元命令；其余动作统一交由引擎 choke point
+        （guard 黑名单 → 能力边界 → 执行 → 审计），确保不可绕过。"""
         parts = line.strip().split()
         if not parts:
             return ""
         cmd, args = parts[0].lower(), parts[1:]
         try:
+            # ---- 元命令：不涉及受管控动作，直接处理 ----
             if cmd in ("help", "?"):
                 return MESSAGES["help"][self.lang]
             if cmd == "lang":
@@ -202,23 +261,6 @@ class CliController:
                 self.lang = args[0].lower()
                 self.engine.lang = self.lang
                 return self.t("lang_set")
-            if cmd == "sysinfo":
-                d = self.adapter.sysinfo()
-                labels = SYSINFO_LABELS[self.lang]
-                width = max(len(labels.get(k, k)) for k in d) + 2
-                return "\n".join(
-                    "%-*s %s" % (width, labels.get(k, k) + ":", v) for k, v in d.items()
-                )
-            if cmd == "os":
-                return self.t("os", self.adapter.name)
-            if cmd in ("ls", "dir"):
-                path = args[0] if args else "."
-                return "\n".join(self.adapter.list_dir(path))
-            if cmd == "exec":
-                if not args:
-                    return self.t("usage_exec")
-                rc, out, err = self.adapter.run(args)
-                return "[exit=%d]\n%s%s" % (rc, out, err)
             if cmd == "combinators":
                 return self._combinators()
             if cmd == "failure-modes":
@@ -229,11 +271,89 @@ class CliController:
                 return self._macro(args)
             if cmd == "intent":
                 return self._intent(args)
+            if cmd == "agent":
+                return self._agent(args)
+            if cmd == "audit":
+                return self._audit(args)
+            if cmd == "capabilities":
+                return self._capabilities()
+            if cmd == "moss":
+                return self._moss(" ".join(args))
+            if cmd == "mission":
+                return self._mission(" ".join(args))
+            if cmd == "status":
+                return self._status()
+            if cmd == "llm":
+                return self._llm(args)
             if cmd in ("exit", "quit"):
                 return EXIT_MARKER
-            return self.t("unknown", cmd)
+            # ---- 已知动作命令：经 choke point（guard + 能力 + 审计）----
+            if cmd in ("os", "sysinfo", "ls", "dir", "exec"):
+                r = self.engine.dispatch_atom(line)
+                if not r.ok:
+                    return r.output or r.error or "FAIL"
+                return r.output or "OK"
+            # ---- 其余输入：先走 MOSS 自然语言理解（NL -> 命令/意图）----
+            from moss import Moss
+            u = Moss(self.lang).understand(line)
+            if u["kind"] == "unknown":
+                return u["narration"]
+            return self._dispatch_resolved(u)
         except Exception as e:
             return self.t("error", e)
+
+    def _dispatch_resolved(self, u: dict) -> str:
+        """把 MOSS 解析出的意图落地执行，并前置旁白。"""
+        kind, target = u["kind"], u["target"]
+        narr = u.get("narration", "")
+        if kind == "command":
+            out = self.dispatch(target)
+        elif kind == "intent":
+            out = self._intent([target])
+        elif kind == "lang":
+            out = self.dispatch("lang " + target)
+        elif kind == "meta":
+            mapping = {
+                "help": lambda: self.dispatch("help"),
+                "status": lambda: self._status(),
+                "moss_intro": lambda: self._moss_intro(),
+                "combinators": lambda: self._combinators(),
+                "failure-modes": lambda: self._failure_modes(),
+                "blacklist": lambda: self._blacklist(),
+                "exit": lambda: EXIT_MARKER,
+            }
+            fn = mapping.get(target)
+            out = fn() if fn else narr
+        else:
+            out = narr
+        if out == EXIT_MARKER:
+            return EXIT_MARKER
+        return (narr + "\n" + out) if (narr and out) else (out or narr)
+
+    def _execute(self, line: str) -> str:
+        """执行单条动作命令的实际逻辑（被引擎 choke point 调用）。"""
+        parts = line.strip().split()
+        if not parts:
+            return ""
+        cmd, args = parts[0].lower(), parts[1:]
+        if cmd == "os":
+            return self.t("os", self.adapter.name)
+        if cmd == "sysinfo":
+            d = self.adapter.sysinfo()
+            labels = SYSINFO_LABELS[self.lang]
+            width = max(len(labels.get(k, k)) for k in d) + 2
+            return "\n".join(
+                "%-*s %s" % (width, labels.get(k, k) + ":", v) for k, v in d.items()
+            )
+        if cmd in ("ls", "dir"):
+            path = args[0] if args else "."
+            return "\n".join(self.adapter.list_dir(path))
+        if cmd == "exec":
+            if not args:
+                return self.t("usage_exec")
+            rc, out, err = self.adapter.run(args)
+            return "[exit=%d]\n%s%s" % (rc, out, err)
+        return self.t("unknown", cmd)
 
     def _combinators(self) -> str:
         if self.lang == "zh":
@@ -292,7 +412,9 @@ class CliController:
             if not node:
                 return self.t("macro_not_found", name)
             r = self.engine.run(node)
-            return r.output or ("OK" if r.ok else "FAIL")
+            if r.ok:
+                return r.output or "OK"
+            return r.output or r.error or "FAIL"
         return self.t("usage_macro")
 
     def _intent(self, args) -> str:
@@ -308,6 +430,255 @@ class CliController:
         r = self.engine.run(node)
         return r.output or ("OK" if r.ok else "FAIL")
 
+    def _agent(self, args) -> str:
+        from agent import get_agent, list_agents, register_agent, AGENT_REGISTRY
+        if not args:
+            return get_agent(self.current_agent_name).describe(self.lang)
+        sub = args[0].lower()
+        if sub == "list":
+            lines = [self.t("agent_list_title", self.current_agent_name)]
+            for name in list_agents():
+                a = AGENT_REGISTRY[name]
+                cur = "  <= 当前" if self.lang == "zh" and name == self.current_agent_name else (
+                    "  <= current" if name == self.current_agent_name else "")
+                lines.append("  %s [%s]%s" % (name, a.role, cur))
+            return "\n".join(lines)
+        if sub == "switch":
+            if len(args) < 2:
+                return self.t("usage_agent")
+            name = args[1]
+            a = get_agent(name)
+            if not a:
+                return self.t("agent_not_found", name)
+            self.current_agent_name = name
+            self.engine.set_agent(a)
+            return self.t("agent_switched", name)
+        if sub == "create":
+            # agent create <name> <role> <all|v1,v2,...> [delegate <parent>]
+            if len(args) < 4:
+                return self.t("usage_agent")
+            name, role, caps_spec = args[1], args[2], args[3]
+            delegate_of = None
+            rest = args[4:]
+            if rest and rest[0].lower() == "delegate" and len(rest) > 1:
+                delegate_of = rest[1]
+            caps = None if caps_spec.lower() == "all" else [
+                c.strip() for c in caps_spec.split(",") if c.strip()
+            ]
+            register_agent(name, role, caps, delegate_of=delegate_of)
+            return self.t("agent_created", name, role)
+        return self.t("usage_agent")
+
+    def _audit(self, args) -> str:
+        n = 20
+        if args and args[0].isdigit():
+            n = max(1, min(200, int(args[0])))
+        return self.t("audit_title", n) + "\n" + self.audit.render(n, self.lang)
+
+    def _capabilities(self) -> str:
+        from agent import get_agent
+        a = get_agent(self.current_agent_name)
+        title = self.t("capabilities_title", self.current_agent_name)
+        if a.capabilities is None:
+            return title + "\n  " + self.t("capabilities_all")
+        return title + "\n  " + ", ".join(sorted(a.capabilities))
+
+    def _moss(self, question: str) -> str:
+        from moss import Moss
+        m = Moss(self.lang)
+        if not question.strip():
+            return self.t("usage_moss")
+        q = question.lower()
+        if any(k in question for k in ("你是谁", "介绍", "你叫什么", "自我介绍")) or \
+                any(k in q for k in ("who are you", "introduce", "your name", "what are you")):
+            return m.introduce()
+        if any(k in question for k in ("几点", "时间", "现在时间")) or \
+                any(k in q for k in ("time", "what time", "clock")):
+            return m.line(m.say("time", time.strftime("%Y-%m-%d %H:%M:%S")))
+        if any(k in question for k in ("能做什么", "能力", "会什么", "功能")) or \
+                any(k in q for k in ("capabilities", "what can you do", "abilities")):
+            return self._capabilities() + "\n" + m.line(
+                "可输入 mission <目标> 让我自主编排执行。" if self.lang == "zh"
+                else "Try 'mission <goal>' to let me orchestrate execution.")
+        fallback = ("我是 MOSS。你可以用自然语言描述需求，或用 mission <目标> 让我分解执行；"
+                    "输入 help 查看全部命令。" if self.lang == "zh" else
+                    "I am MOSS. Describe your need in plain language, or use "
+                    "'mission <goal>' and I will decompose and execute it; type 'help' for all commands.")
+        return m.line(fallback)
+
+    def _moss_intro(self) -> str:
+        from moss import Moss
+        return Moss(self.lang).introduce()
+
+    def _mission(self, goal: str) -> str:
+        from moss import Moss
+        m = Moss(self.lang)
+        if not goal.strip():
+            return self.t("usage_mission")
+        plan = m.plan(goal)
+        lines = [plan["narration"]]
+        if plan.get("empty"):
+            return plan["narration"]
+        if "intent" in plan:
+            out = self._intent([plan["intent"]])
+            if out:
+                lines.append(out)
+            lines.append(m.line(m.say("action_done")))
+            return "\n".join(lines)
+        # 逐步执行：每步先 MOSS 旁白（按当前语言），再经 choke point 执行（带 guard / 能力 / 审计）
+        for cmd in plan.get("steps", []):
+            lines.append(m.line(m.say("step", m.step_text(cmd))))
+            out = self.dispatch(cmd)
+            if out and out != EXIT_MARKER:
+                lines.append(out)
+        lines.append(m.line(m.say("action_done")))
+        return "\n".join(x for x in lines if x)
+
+    def _status(self) -> str:
+        from moss import Moss
+        from agent import get_agent
+        m = Moss(self.lang)
+        agent = get_agent(self.current_agent_name)
+        return m.status_text(self.adapter, agent, self.audit, self.lang)
+
+    def _llm(self, args) -> str:
+        """Free-LLM Router：多厂商 LLM 接入（配置 / 测试 / 提问）。
+
+        安全模型：作为元命令自行复刻能力检查 + 审计，但做脱敏处理——
+        明文 API Key 绝不写入审计日志，`llm ask` 的提示词内容也不落盘。
+        （不走通用 guard()，因为提示词可能含 rm -rf 等子串而被误拦。）
+        """
+        from agent import get_agent
+        from llm_router import LLMConfig, PROVIDERS, chat, mask_key
+        agent = get_agent(self.current_agent_name)
+        zh = self.lang == "zh"
+        chain = agent.delegation_chain() if agent else []
+
+        # 能力边界：复刻 choke point 的越权拒绝 + 审计
+        if not agent.allows("llm"):
+            msg = self.engine.t("cap_denied", self.current_agent_name, "llm")
+            self.audit.record(self.current_agent_name, "llm", False,
+                              "拦截: 越权" if zh else "denied: capability",
+                              delegation=chain)
+            return msg
+
+        cfg = LLMConfig()
+
+        def _audit(masked_cmd, ok, note=""):
+            self.audit.record(self.current_agent_name, masked_cmd, ok, note,
+                              delegation=chain)
+
+        if not args:
+            _audit("llm", True)
+            return cfg.render(self.lang)
+
+        sub = args[0].lower()
+
+        if sub == "providers":
+            _audit("llm providers", True)
+            title = ("支持的 LLM 接入方式（均为 OpenAI 兼容 /chat/completions）:"
+                     if zh else "Supported LLM providers (all OpenAI-compatible):")
+            lines = [title]
+            for name, p in PROVIDERS.items():
+                free = " [免费/free]" if p.get("free_tier") else ""
+                lines.append("  %-10s base_url=%-42s model=%-22s %s%s" % (
+                    name, p["base_url"] or "(自设/custom)",
+                    p["model"] or "(自设/custom)", p["note"], free))
+            return "\n".join(lines)
+
+        if sub == "reset":
+            cfg.reset()
+            _audit("llm reset", True)
+            return self.t("llm_reset_ok")
+
+        if sub == "test":
+            if not cfg.is_configured():
+                _audit("llm test", False, "未配置/not configured")
+                return cfg.render(self.lang)
+            ok, text = chat(cfg, "ping",
+                            system="Reply with exactly: PONG")
+            _audit("llm test", ok)
+            if zh:
+                return ("[连通性测试成功] %s" % text) if ok else ("[连通性测试失败] %s" % text)
+            return ("[connectivity OK] %s" % text) if ok else ("[connectivity FAIL] %s" % text)
+
+        if sub == "ask":
+            prompt = " ".join(args[1:])
+            if not prompt.strip():
+                return self.t("usage_llm")
+            if not cfg.is_configured():
+                _audit("llm ask", False, "未配置/not configured")
+                return cfg.render(self.lang)
+            ok, text = chat(cfg, prompt)
+            # 审计只记录动作与提示词长度，不记录提示词内容（隐私）
+            _audit("llm ask", ok, "len=%d" % len(prompt))
+            return text
+
+        if sub == "unset":
+            if len(args) >= 3 and args[1].lower() == "header":
+                cfg.unset_header(args[2])
+                cfg.save()
+                _audit("llm unset header %s" % args[2], True)
+                return self.t("llm_set_ok", "header:" + args[2], "(removed)")
+            return self.t("usage_llm")
+
+        if sub == "set":
+            if len(args) < 3:
+                return self.t("usage_llm")
+            field = args[1].lower()
+            if field == "provider":
+                name = args[2].lower()
+                if name not in PROVIDERS:
+                    return self.t("llm_unknown_provider", name)
+                cfg.update(provider=name)
+                cfg.save()
+                _audit("llm set provider %s" % name, True)
+                return self.t("llm_set_ok", "provider", name)
+            if field == "model":
+                val = " ".join(args[2:])
+                cfg.update(model=val)
+                cfg.save()
+                _audit("llm set model %s" % val, True)
+                return self.t("llm_set_ok", "model", val)
+            if field == "base_url":
+                val = " ".join(args[2:])
+                cfg.update(base_url=val)
+                cfg.save()
+                _audit("llm set base_url %s" % val, True)
+                return self.t("llm_set_ok", "base_url", val)
+            if field == "key":
+                val = " ".join(args[2:])
+                cfg.update(api_key=val)
+                cfg.save()
+                _audit("llm set key ***", True)  # 明文密钥绝不写入审计
+                return self.t("llm_set_ok", "api_key", mask_key(val))
+            if field == "timeout":
+                try:
+                    n = max(1, min(300, int(args[2])))
+                except ValueError:
+                    return self.t("usage_llm")
+                cfg.update(timeout=n)
+                cfg.save()
+                _audit("llm set timeout %d" % n, True)
+                return self.t("llm_set_ok", "timeout", str(n))
+            if field == "insecure":
+                val = args[2].lower() in ("on", "true", "1", "yes")
+                cfg.update(insecure=val)
+                cfg.save()
+                _audit("llm set insecure %s" % val, True)
+                return self.t("llm_set_ok", "insecure", str(val))
+            if field == "header":
+                if len(args) < 4:
+                    return self.t("usage_llm")
+                k, v = args[2], " ".join(args[3:])
+                cfg.update(headers={k: v})
+                cfg.save()
+                _audit("llm set header %s" % k, True)
+                return self.t("llm_set_ok", "header:" + k, v)
+            return self.t("usage_llm")
+
+        return self.t("usage_llm")
+
     def help(self) -> str:
         return MESSAGES["help"][self.lang]
 
@@ -316,6 +687,8 @@ def interactive(lang: str = "zh"):
     ctrl = CliController(detect_adapter(), lang)
     print("%s  (platform=%s)" % (ctrl.t("title"), ctrl.adapter.name))
     print(ctrl.t("hint"))
+    from moss import Moss
+    print(Moss(lang).line(Moss(lang).say("boot")))
     while True:
         try:
             line = input("sumeru> ")
