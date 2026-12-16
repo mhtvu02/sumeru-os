@@ -229,6 +229,21 @@ MOSS: 正在列出工作目录……
 MOSS: 执行完毕。
 ```
 
+支持 **计划预演**与**可选 LLM 辅助规划**（均不破坏离线/安全模型）：
+
+- `mission --dry-run <目标>`：仅展示规划结果与将要执行的组合子/步骤，**不实际执行任何命令**，但会写入审计记录 `PLAN ...`（可追溯）。
+- 当规则引擎无法分解且已配置 LLM（`llm set ...`）时，MOSS 会尝试让 LLM 返回**受限计划行**（仅允许 `os/sysinfo/ls .` 与 `seq/pipe/parallel/if/retry/fallback` 白名单），解析后仍由组合引擎经 `guard → 能力边界 → 审计` 执行。
+- 任务最小权限令牌：`mission` 执行前会根据计划临时授予所需动词（如 `os, sysinfo, ls`），执行结束后自动回收，避免“长期全权残留”。
+
+示例（预演）：
+```
+sumeru> mission --dry-run 全面检查系统
+MOSS: 已生成执行计划（3 步）：seq os|sysinfo|ls .
+（预演模式：不执行任何命令，仍受 guard/capability 审计约束）
+  -> spec: seq os|sysinfo|ls .
+  -> steps: os | sysinfo | ls .
+```
+
 规划器先匹配富模式（全面检查 → 三步体检；报告 → `report` 意图；探针 → `probe` 意图；稳健 → `robust_ls` 意图），也匹配组合子模式（条件分支 → `if`；重试 → `retry`；备用回退 → `fallback`），否则退化为通用动词抽取（按目标中动词出现顺序串成顺序链），无法分解则明确告知。
 
 组合子模式示例：

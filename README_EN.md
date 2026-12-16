@@ -240,6 +240,11 @@ MOSS: Performing list working directory ...
 MOSS: Execution complete.
 ```
 
+Advanced behaviors (still secure/offline-capable):
+- `mission --dry-run <goal>`: show the plan only (writes an audited `PLAN ...` entry; no commands executed).
+- If rules cannot decompose and LLM is configured, MOSS may request a **whitelisted plan line** (`intent=`/`spec=`/`steps=` with allowed verbs/DSL), which is still executed via the engine choke point (guard → capability → audit).
+- **Ephemeral capability tokens**: `mission` temporarily grants only the verbs inferred from the plan and clears them after execution.
+
 The planner also matches combinator patterns (conditional → `if`; retry → `retry`; fallback → `fallback`), otherwise falls back to generic verb extraction (chaining verbs in order of appearance into a sequence), and states clearly when a goal cannot be decomposed.
 
 Combinator pattern examples:

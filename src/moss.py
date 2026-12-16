@@ -261,7 +261,7 @@ class Moss:
         return self.STEP_NARR.get(cmd, {}).get(self.lang, cmd)
 
     def plan(self, goal: str) -> dict:
-        """把自然语言目标分解为可执行计划。
+        """把自然语言目标分解为可执行计划（规则优先，LLM 可选辅助）。
 
         返回 {"narration":..., "steps":[cmd,...], "spec":DSL} 或
              {"narration":..., "intent":名称} 或
@@ -295,7 +295,64 @@ class Moss:
             return {"narration": self.line(self.say("plan_generated", len(steps), spec)),
                     "steps": steps, "spec": spec}
 
+        # 规则无法分解时，尝试 LLM 辅助规划（可选，失败则回退为空）
+        llm_plan = self._llm_plan_assist(goal)
+        if llm_plan:
+            return llm_plan
+
         return {"narration": self.line(self.say("plan_empty")), "empty": True}
+
+    def _llm_plan_assist(self, goal: str) -> dict:
+        """可选 LLM 辅助规划：仅在 llm 已配置时尝试。返回 None 表示不使用或失败。
+
+        约束：LLM 只能建议已知命令/组合子 DSL（os/sysinfo/ls/seq|pipe|parallel|if|retry|fallback），
+        最终仍由组合引擎执行（受 guard/capability/audit 约束）。
+        """
+        try:
+            from llm_router import LLMConfig, chat
+        except Exception:
+            return None
+        cfg = LLMConfig()
+        if not cfg.is_configured():
+            return None
+        lang = self.lang
+        system = (
+            "You are a planner for SUMERU OS CLI. Return ONLY a short plan in this form:\n"
+            "- One of: intent=<name> OR spec=<dsl> OR steps=<cmd1>;<cmd2>\n"
+            "Allowed commands: os, sysinfo, ls .\n"
+            "Allowed DSL prefixes: seq, pipe, parallel, if, retry, fallback\n"
+            "No explanation, no markdown, just the plan line."
+            if lang == "en" else
+            "你是 SUMERU OS CLI 的规划器。只返回一行计划：\n"
+            "- 只能是：intent=<名称> 或 spec=<dsl> 或 steps=<cmd1>;<cmd2>\n"
+            "允许命令：os, sysinfo, ls .\n"
+            "允许 DSL 前缀：seq, pipe, parallel, if, retry, fallback\n"
+            "不要解释、不要 Markdown，只要这行计划。"
+        )
+        ok, text = chat(cfg, f"Goal: {goal}\nReturn plan line:", system=system, timeout=15)
+        if not ok:
+            return None
+        line = (text or "").strip().splitlines()[0].strip()
+        # 解析
+        if line.startswith("intent="):
+            name = line.split("=", 1)[1].strip()
+            if name in ("inspect", "report", "probe", "robust_ls"):
+                return {"intent": name, "narration": self.line(
+                    self.say("plan_intent", name) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
+        if line.startswith("spec="):
+            spec = line.split("=", 1)[1].strip()
+            # 严格白名单校验
+            if spec.startswith(("seq ", "pipe ", "parallel ", "if ", "retry ", "fallback ")):
+                return {"spec": spec, "steps": ["os"], "narration": self.line(
+                    self.say("plan_generated", 1, spec) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
+        if line.startswith("steps="):
+            cmds_str = line.split("=", 1)[1].strip()
+            cmds = [c.strip() for c in cmds_str.split(";") if c.strip() in ("os", "sysinfo", "ls .")]
+            if cmds:
+                spec = "seq " + "|".join(cmds)
+                return {"steps": cmds, "spec": spec, "narration": self.line(
+                    self.say("plan_generated", len(cmds), spec) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
+        return None
 
     # ----- 态势 ----- #
     def status_text(self, adapter, agent, audit, lang: str = None) -> str:

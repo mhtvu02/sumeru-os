@@ -57,12 +57,27 @@ class Agent:
         else:
             self.capabilities = set(capabilities)
         self.delegate_of = delegate_of  # 委托方 agent 名，构成委托链
+        self._temp_capabilities = set()  # 使命/临时令牌：只在本次任务期间临时授予，结束后清空
 
     def allows(self, verb):
-        """该主体是否被允许调用命令动词 verb。"""
+        """该主体是否被允许调用命令动词 verb（含临时能力令牌）。"""
         if self.capabilities is None:
             return True
+        if verb in self._temp_capabilities:
+            return True
         return verb in self.capabilities
+
+    def grant_temp(self, verbs):
+        """临时授予能力（使命最小权限令牌）。"""
+        if self.capabilities is None:
+            return
+        for v in verbs:
+            if v:
+                self._temp_capabilities.add(v)
+
+    def clear_temp(self):
+        """清空临时能力令牌（使命结束后回收）。"""
+        self._temp_capabilities.clear()
 
     def delegation_chain(self):
         """返回委托链：从最初委托方到自身。"""
@@ -78,12 +93,14 @@ class Agent:
         return chain
 
     def revoke(self, verb: str) -> bool:
-        """撤销该主体的一项能力。返回是否实际做了撤销（动词存在于能力集中）。"""
+        """撤销该主体的一项能力（不影响临时能力）。"""
         if self.capabilities is None:
             return False
         if verb in self.capabilities:
             self.capabilities.discard(verb)
+            self._temp_capabilities.discard(verb)
             return True
+        self._temp_capabilities.discard(verb)
         return False
 
     def describe(self, lang="zh"):

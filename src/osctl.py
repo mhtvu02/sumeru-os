@@ -66,8 +66,8 @@ MESSAGES = {
         "en": "Usage: moss <question>   (e.g. moss who are you / moss what time)",
     },
     "usage_mission": {
-        "zh": "用法: mission <目标>   （如 mission 全面检查系统）",
-        "en": "Usage: mission <goal>   (e.g. mission do a full system check)",
+        "zh": "用法: mission [--dry-run] <目标>   （如 mission 全面检查系统）",
+        "en": "Usage: mission [--dry-run] <goal>   (e.g. mission do a full system check)",
     },
     "usage_llm": {
         "zh": "用法: llm | llm providers | llm set provider|model|key|base_url|timeout|header <值> | llm unset header <k> | llm test | llm ask <问题> | llm reset",
@@ -556,37 +556,93 @@ class CliController:
     def _mission(self, goal: str) -> str:
         from moss import Moss
         m = Moss(self.lang)
+        goal = (goal or "").strip()
+        dry = False
+        if goal.startswith("--dry-run "):
+            dry = True
+            goal = goal[len("--dry-run "):].strip()
+        elif goal.startswith("dry-run "):
+            dry = True
+            goal = goal[len("dry-run "):].strip()
+        elif goal.startswith("dry "):
+            dry = True
+            goal = goal[len("dry "):].strip()
         if not goal.strip():
             return self.t("usage_mission")
         plan = m.plan(goal)
         lines = [plan["narration"]]
         if plan.get("empty"):
+            self.audit.record(self.current_agent_name, "mission " + goal, False, "plan_empty", delegation=self.engine.agent.delegation_chain() if self.engine.agent else [])
             return plan["narration"]
-        if "intent" in plan:
-            out = self._intent([plan["intent"]])
-            if out:
-                lines.append(out)
-            lines.append(m.line(m.say("action_done")))
+        plan_desc = "intent=" + plan.get("intent") if "intent" in plan else ("spec=" + plan.get("spec") if "spec" in plan else ("steps=" + "|".join(plan.get("steps", []))))
+        # Dry-run：仅展示计划，并写入 PLAN 审计
+        if dry:
+            self.audit.record(self.current_agent_name, "mission --dry-run " + goal, True, "PLAN " + plan_desc, delegation=self.engine.agent.delegation_chain() if self.engine.agent else [])
+            if self.lang == "zh":
+                lines.append("（预演模式：不执行任何命令，仍受 guard/capability 审计约束）")
+            else:
+                lines.append("(dry-run: no commands executed; still subject to guard/capability/audit rules)")
+            if "intent" in plan:
+                lines.append("  -> intent: " + plan["intent"])
+            if "spec" in plan:
+                lines.append("  -> spec: " + plan["spec"])
+            if "steps" in plan:
+                lines.append("  -> steps: " + " | ".join(plan["steps"]))
             return "\n".join(lines)
+        # 任务最小权限令牌：根据 plan 推断需要的 verb，临时授予后执行，结束清空
+        temp_verbs = set()
+        if "intent" in plan:
+            temp_verbs.update(["intent"])  # intent 走 _intent（内部会 dispatch_atom）
         if "spec" in plan:
-            # 组合子 DSL（seq/pipe/parallel/if/retry/fallback）经 choke point 执行：
-            # 宏引擎会对每个原子命令做 guard → 能力边界 → 审计，保证不可绕过。
-            lines.append(m.line(m.say("step", m.combinator_text(plan["spec"]))))
-            node = self.engine.parse_macro(plan["spec"])
-            r = self.engine.run(node)
-            out = r.output or ("OK" if r.ok else "FAIL")
-            if out:
-                lines.append(out)
+            # 组合子 DSL 里包含的原子命令动词
+            for part in plan["spec"].replace("|", " ").replace("then", " ").replace("else", " ").split():
+                if part.lower() in ("seq", "pipe", "parallel", "if", "retry", "fallback", "fb"):
+                    continue
+                v = part.strip().split(None, 1)[0].lower()
+                if v in ("os", "sysinfo", "ls", "dir", "exec"):
+                    temp_verbs.add(v)
+        if "steps" in plan:
+            for c in plan.get("steps", []):
+                v = c.strip().split(None, 1)[0].lower()
+                if v in ("os", "sysinfo", "ls", "dir", "exec"):
+                    temp_verbs.add(v)
+        if not temp_verbs:
+            temp_verbs = {"os", "sysinfo", "ls"}  # 兜底
+        agent = self.engine.agent
+        try:
+            if agent is not None and agent.capabilities is not None and temp_verbs:
+                agent.grant_temp(temp_verbs)
+                self.audit.record(self.current_agent_name, "mission " + goal, True,
+                                  "TEMP_GRANT " + ",".join(sorted(temp_verbs)),
+                                  delegation=agent.delegation_chain())
+            if "intent" in plan:
+                out = self._intent([plan["intent"]])
+                if out:
+                    lines.append(out)
+                lines.append(m.line(m.say("action_done")))
+                return "\n".join(lines)
+            if "spec" in plan:
+                lines.append(m.line(m.say("step", m.combinator_text(plan["spec"]))))
+                node = self.engine.parse_macro(plan["spec"])
+                r = self.engine.run(node)
+                out = r.output or ("OK" if r.ok else "FAIL")
+                if out:
+                    lines.append(out)
+                lines.append(m.line(m.say("action_done")))
+                return "\n".join(x for x in lines if x)
+            if "steps" in plan and plan["steps"]:
+                for cmd in plan.get("steps", []):
+                    lines.append(m.line(m.say("step", m.step_text(cmd))))
+                    out = self.dispatch(cmd)
+                    if out and out != EXIT_MARKER:
+                        lines.append(out)
+                lines.append(m.line(m.say("action_done")))
+                return "\n".join(x for x in lines if x)
             lines.append(m.line(m.say("action_done")))
             return "\n".join(x for x in lines if x)
-        # 逐步执行：每步先 MOSS 旁白（按当前语言），再经 choke point 执行（带 guard / 能力 / 审计）
-        for cmd in plan.get("steps", []):
-            lines.append(m.line(m.say("step", m.step_text(cmd))))
-            out = self.dispatch(cmd)
-            if out and out != EXIT_MARKER:
-                lines.append(out)
-        lines.append(m.line(m.say("action_done")))
-        return "\n".join(x for x in lines if x)
+        finally:
+            if agent is not None:
+                agent.clear_temp()
 
     def _status(self) -> str:
         from moss import Moss
