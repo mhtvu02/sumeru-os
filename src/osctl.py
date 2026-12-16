@@ -49,9 +49,11 @@ MESSAGES = {
         "en": "Usage: intent <name> or intent list",
     },
     "usage_agent": {
-        "zh": "用法: agent | agent list | agent switch <名称> | agent create <名称> <角色> <all|动词,...> [delegate <父主体>]",
-        "en": "Usage: agent | agent list | agent switch <name> | agent create <name> <role> <all|verbs,...> [delegate <parent>]",
+        "zh": "用法: agent | agent list | agent switch <名称> | agent create <名称> <角色> <all|动词,...> [delegate <父主体>] | agent revoke <名称> <动词>",
+        "en": "Usage: agent | agent list | agent switch <name> | agent create <name> <role> <all|verbs,...> [delegate <parent>] | agent revoke <name> <verb>",
     },
+    "agent_revoked": {"zh": "已撤销主体 %s 的权限: %s", "en": "Revoked permission %s from subject %s"},
+    "agent_revoke_noop": {"zh": "主体 %s 没有权限: %s", "en": "Subject %s has no permission: %s"},
     "agent_switched": {"zh": "已切换到主体: %s", "en": "Switched to subject: %s"},
     "agent_not_found": {"zh": "主体不存在: %s", "en": "Subject not found: %s"},
     "agent_created": {"zh": "已注册主体: %s (角色=%s)", "en": "Registered subject: %s (role=%s)"},
@@ -320,6 +322,12 @@ class CliController:
                 "combinators": lambda: self._combinators(),
                 "failure-modes": lambda: self._failure_modes(),
                 "blacklist": lambda: self._blacklist(),
+                "audit": lambda: self._audit([]),
+                "capabilities": lambda: self._capabilities(),
+                "agent": lambda: self._agent([]),
+                "macro": lambda: self._macro(["list"]),
+                "intent": lambda: self._intent(["list"]),
+                "llm": lambda: self._llm([]),
                 "exit": lambda: EXIT_MARKER,
             }
             fn = mapping.get(target)
@@ -467,13 +475,48 @@ class CliController:
             ]
             register_agent(name, role, caps, delegate_of=delegate_of)
             return self.t("agent_created", name, role)
+        if sub == "revoke":
+            if len(args) < 3:
+                return self.t("usage_agent")
+            name, verb = args[1], args[2].lower()
+            a = get_agent(name)
+            if not a:
+                return self.t("agent_not_found", name)
+            if not a.revoke(verb):
+                return self.t("agent_revoke_noop", name, verb)
+            return self.t("agent_revoked", name, verb)
         return self.t("usage_agent")
 
     def _audit(self, args) -> str:
         n = 20
-        if args and args[0].isdigit():
-            n = max(1, min(200, int(args[0])))
-        return self.t("audit_title", n) + "\n" + self.audit.render(n, self.lang)
+        filt_agent = None
+        filt_cmd = None
+        filt_ok = None
+        i = 0
+        while i < len(args):
+            a = args[i].lower()
+            if a == "agent" and i + 1 < len(args):
+                filt_agent = args[i + 1]; i += 2; continue
+            if a == "cmd" and i + 1 < len(args):
+                filt_cmd = args[i + 1]; i += 2; continue
+            if a in ("ok", "deny"):
+                filt_ok = (a == "ok"); i += 1; continue
+            if a.isdigit():
+                n = max(1, min(200, int(a))); i += 1; continue
+            i += 1
+        recs = self.audit.filter(agent=filt_agent, cmd=filt_cmd, ok=filt_ok)
+        lines = [self.t("audit_title", n)]
+        shown = recs[-n:]
+        if not shown:
+            return lines[0] + "\n" + ("（无匹配记录）" if self.lang == "zh" else "(no matching records)")
+        out_lines = []
+        for r in shown:
+            mark = "OK " if r["ok"] else "DENY" if r["note"].startswith(("denied", "拦截", "blocked", "危险")) else "FAIL"
+            chain = " -> ".join(r["chain"]) if r.get("chain") else r["agent"]
+            out_lines.append("[%s] %s %s  %s%s" % (
+                r["t"], mark, chain, r["cmd"],
+                ("  (%s)" % r["note"]) if r["note"] else ""))
+        return lines[0] + "\n" + "\n".join(out_lines)
 
     def _capabilities(self) -> str:
         from agent import get_agent
@@ -525,6 +568,17 @@ class CliController:
                 lines.append(out)
             lines.append(m.line(m.say("action_done")))
             return "\n".join(lines)
+        if "spec" in plan:
+            # 组合子 DSL（seq/pipe/parallel/if/retry/fallback）经 choke point 执行：
+            # 宏引擎会对每个原子命令做 guard → 能力边界 → 审计，保证不可绕过。
+            lines.append(m.line(m.say("step", m.combinator_text(plan["spec"]))))
+            node = self.engine.parse_macro(plan["spec"])
+            r = self.engine.run(node)
+            out = r.output or ("OK" if r.ok else "FAIL")
+            if out:
+                lines.append(out)
+            lines.append(m.line(m.say("action_done")))
+            return "\n".join(x for x in lines if x)
         # 逐步执行：每步先 MOSS 旁白（按当前语言），再经 choke point 执行（带 guard / 能力 / 审计）
         for cmd in plan.get("steps", []):
             lines.append(m.line(m.say("step", m.step_text(cmd))))

@@ -335,4 +335,77 @@ def self_test() -> list:
     info = LLMConfig(path=tmp).provider_info()  # default provider=deepseek
     checks.append(("default_provider_sane", bool(info["base_url"]) and info["name"] == "deepseek"))
 
+    # 7) 离线 mock chat：不联网，验证请求构造 / Authorization 头 / system 消息 /
+    #    HTTP 错误与 URL 错误的兜底处理
+    import os as _os
+    chat_tmp = _os.path.join(_ROOT, "build", "selftest.llm.chat.json")
+    if _os.path.exists(chat_tmp):
+        _os.remove(chat_tmp)
+    _orig_urlopen = urllib.request.urlopen
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, raw):
+            self._raw = raw
+        def read(self):
+            return self._raw
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def _fake_open(req, timeout=None, context=None):
+        calls.append((req.full_url, req.data, dict(req.header_items())))
+        body = json.loads(req.data) if req.data else {}
+        prompt = (body.get("messages") or [{}])[-1].get("content", "")
+        raw = json.dumps({"choices": [{"message": {"content": "echo:" + prompt}}]}).encode("utf-8")
+        return _FakeResp(raw)
+
+    urllib.request.urlopen = _fake_open
+    try:
+        cc = LLMConfig(path=chat_tmp)
+        cc.update(provider="ollama", model="qwen2.5:7b", api_key="dummy-key-12345")
+        cc.save()
+        ok, text = chat(cc, "hello")
+        chat_mock_ok = ok and text == "echo:hello" and len(calls) == 1 \
+            and calls[0][0].rstrip("/").endswith("/chat/completions")
+        auth_hdr = dict(calls[0][2]).get("Authorization", "")
+        auth_ok = auth_hdr == "Bearer dummy-key-12345"
+        ok2, text2 = chat(cc, "hi", system="you are moss")
+        sys_ok = ok2 and text2 == "echo:hi" and b"you are moss" in calls[1][1]
+    finally:
+        urllib.request.urlopen = _orig_urlopen
+        if _os.path.exists(chat_tmp):
+            _os.remove(chat_tmp)
+
+    def _raise_http(req, timeout=None, context=None):
+        raise urllib.error.HTTPError("http://x/v1/chat/completions", 401, "Unauthorized", {}, None)
+
+    urllib.request.urlopen = _raise_http
+    try:
+        cc2 = LLMConfig(path=chat_tmp)
+        cc2.update(provider="ollama", model="qwen2.5:7b", api_key="k")
+        cc2.save()
+        ok3, text3 = chat(cc2, "hi")
+        http_err_ok = (not ok3) and "HTTP 401" in text3
+    finally:
+        urllib.request.urlopen = _orig_urlopen
+
+    def _raise_url(req, timeout=None, context=None):
+        raise urllib.error.URLError("boom")
+
+    urllib.request.urlopen = _raise_url
+    try:
+        cc3 = LLMConfig(path=chat_tmp)
+        cc3.update(provider="ollama", model="qwen2.5:7b", api_key="k")
+        cc3.save()
+        ok4, text4 = chat(cc3, "hi")
+        url_err_ok = (not ok4) and ("network error" in text4.lower() or "调用异常" in text4)
+    finally:
+        urllib.request.urlopen = _orig_urlopen
+
+    checks.append(("chat_mock_request", chat_mock_ok and auth_ok and sys_ok))
+    checks.append(("chat_mock_http_error", http_err_ok))
+    checks.append(("chat_mock_url_error", url_err_ok))
+
     return checks

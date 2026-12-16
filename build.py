@@ -213,7 +213,48 @@ def selftest():
         l_ok = False
         print("  %-22s FAIL (%s)" % ("llm", e))
     print("[OK] llm selftest passed" if l_ok else "[FAIL] llm selftest failed")
-    return ok and combo_ok and a_ok and m_ok and l_ok
+
+    # CLI 控制层自检：离线验证 guard 黑名单 / 能力越权 / MOSS 自然语言理解，不联网
+    c_ok = True
+    try:
+        reset_registry()
+        ctrl = CliController(detect_adapter(), "zh",
+                             audit_path=os.path.join(BUILD, "selftest_ctl.audit.log"))
+        # 基础命令可执行（user 全权）
+        c_ok &= bool(ctrl.dispatch("help"))
+        c_ok &= ("platform" in ctrl.dispatch("os").lower() or "平台" in ctrl.dispatch("os"))
+        c_ok &= bool(ctrl.dispatch("sysinfo"))
+        c_ok &= bool(ctrl.dispatch("ls ."))
+        # guard 黑名单：exec rm -rf 被拦截，不触及真实文件系统
+        r = ctrl.engine.dispatch_atom("exec rm -rf /tmp")
+        c_ok &= (not r.ok)
+        # guest 无 llm 能力 -> 越权拒绝
+        c_ok &= not get_agent("guest").allows("llm")
+        ctrl.current_agent_name = "guest"
+        ctrl.engine.set_agent(get_agent("guest"))
+        out = ctrl.dispatch("llm ask hi")
+        c_ok &= ("无权" in out or "denied" in out.lower() or "拒绝" in out)
+        # moss 无 exec 能力 -> 越权拒绝
+        c_ok &= not get_agent("moss").allows("exec")
+        ctrl.current_agent_name = "moss"
+        ctrl.engine.set_agent(get_agent("moss"))
+        out = ctrl.dispatch("exec echo hi")
+        c_ok &= ("无权" in out or "denied" in out.lower() or "拒绝" in out)
+        # 回到 user，MOSS 自然语言理解 -> sysinfo
+        ctrl.current_agent_name = "user"
+        ctrl.engine.set_agent(get_agent("user"))
+        out = ctrl.dispatch("帮我看看系统信息")
+        c_ok &= ("sysinfo" in out or "系统信息" in out or "Platform" in out or "平台" in out)
+        # 清理自检产生的审计日志
+        p = os.path.join(BUILD, "selftest_ctl.audit.log")
+        if os.path.exists(p):
+            os.remove(p)
+        print("  %-12s %s" % ("ctl", "PASS" if c_ok else "FAIL"))
+    except Exception as e:
+        c_ok = False
+        print("  %-12s FAIL (%s)" % ("ctl", e))
+
+    return ok and combo_ok and a_ok and m_ok and l_ok and c_ok
 
 
 def clean():

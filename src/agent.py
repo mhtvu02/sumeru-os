@@ -77,6 +77,15 @@ class Agent:
         chain.reverse()
         return chain
 
+    def revoke(self, verb: str) -> bool:
+        """撤销该主体的一项能力。返回是否实际做了撤销（动词存在于能力集中）。"""
+        if self.capabilities is None:
+            return False
+        if verb in self.capabilities:
+            self.capabilities.discard(verb)
+            return True
+        return False
+
     def describe(self, lang="zh"):
         caps = "ALL" if self.capabilities is None else ", ".join(sorted(self.capabilities))
         chain = " -> ".join(self.delegation_chain())
@@ -183,6 +192,18 @@ class AuditLog:
     def recent(self, n=20):
         with self._lock:
             return list(self.records[-n:])
+
+    def filter(self, agent: str = None, cmd: str = None, ok: bool = None):
+        """按主体 / 命令 / 执行结果过滤审计记录，返回匹配列表（不改变原表）。"""
+        with self._lock:
+            recs = list(self.records)
+        if agent:
+            recs = [r for r in recs if r.get("agent") == agent]
+        if cmd:
+            recs = [r for r in recs if r.get("cmd") == cmd]
+        if ok is not None:
+            recs = [r for r in recs if r.get("ok") == ok]
+        return recs
 
     def render(self, n=20, lang="zh"):
         recs = self.recent(n)

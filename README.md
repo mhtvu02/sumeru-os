@@ -169,8 +169,12 @@ sumeru> agent list            列出所有主体
 sumeru> agent switch agent    切换当前主体
 sumeru> agent create bot helper ls,os delegate user
                               注册主体 bot：角色 helper，能力 ls+os，委托自 user
+sumeru> agent revoke bot os   撤销主体 bot 的 os 权限（可撤销单项能力）
 sumeru> capabilities          查看当前主体可执行的命令
 sumeru> audit [n]             查看最近 n 条审计（默认 20）
+sumeru> audit agent bot       按主体过滤审计记录
+sumeru> audit cmd ls          按命令过滤审计记录
+sumeru> audit deny            仅显示被拒绝的记录
 ```
 
 ### 示例：委托链 + 越权拒绝 + 审计
@@ -225,7 +229,24 @@ MOSS: 正在列出工作目录……
 MOSS: 执行完毕。
 ```
 
-规划器先匹配富模式（全面检查 → 三步体检；报告 → `report` 意图；探针 → `probe` 意图；稳健 → `robust_ls` 意图），否则退化为通用动词抽取（按目标中动词出现顺序串成顺序链），无法分解则明确告知。
+规划器先匹配富模式（全面检查 → 三步体检；报告 → `report` 意图；探针 → `probe` 意图；稳健 → `robust_ls` 意图），也匹配组合子模式（条件分支 → `if`；重试 → `retry`；备用回退 → `fallback`），否则退化为通用动词抽取（按目标中动词出现顺序串成顺序链），无法分解则明确告知。
+
+组合子模式示例：
+```
+sumeru> mission 如果是 windows 则
+MOSS: 已生成执行计划（1 步）：if os=windows then sysinfo else os
+MOSS: 执行平台条件分支……
+<按平台输出 sysinfo 或 os>
+MOSS: 执行完毕。
+sumeru> mission 多次尝试
+MOSS: 已生成执行计划（1 步）：retry os 3
+MOSS: 执行失败重试……
+MOSS: 执行完毕。
+sumeru> mission 切换备用
+MOSS: 已生成执行计划（1 步）：fallback os|sysinfo
+MOSS: 执行备用回退链……
+MOSS: 执行完毕。
+```
 
 ### 3. 人格与态势
 

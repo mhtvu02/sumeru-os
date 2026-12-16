@@ -180,8 +180,12 @@ sumeru> agent list                  list all subjects
 sumeru> agent switch agent          switch the current subject
 sumeru> agent create bot helper ls,os delegate user
                                     register bot: role helper, caps ls+os, delegated from user
+sumeru> agent revoke bot os           revoke bot's permission on os (revoke a single capability)
 sumeru> capabilities                show commands the current subject may run
-sumeru> audit [n]                   show last n audit entries (default 20)
+sumeru> audit [n]                     show last n audit entries (default 20)
+sumeru> audit agent bot               filter audit records by subject
+sumeru> audit cmd ls                  filter audit records by command
+sumeru> audit deny                    show only denied records
 ```
 
 ### Example: delegation chain + denial + audit
@@ -236,7 +240,24 @@ MOSS: Performing list working directory ...
 MOSS: Execution complete.
 ```
 
-The planner first matches rich patterns (full check → 3-step physical; report → `report` intent; probe → `probe` intent; robust → `robust_ls` intent), otherwise falls back to generic verb extraction (chaining verbs in order of appearance into a sequence), and states clearly when a goal cannot be decomposed.
+The planner also matches combinator patterns (conditional → `if`; retry → `retry`; fallback → `fallback`), otherwise falls back to generic verb extraction (chaining verbs in order of appearance into a sequence), and states clearly when a goal cannot be decomposed.
+
+Combinator pattern examples:
+```
+sumeru> mission if windows then
+MOSS: Execution plan generated (1 step): if os=windows then sysinfo else os
+MOSS: Run platform conditional branch ...
+<sysinfo or os output depending on platform>
+MOSS: Execution complete.
+sumeru> mission retry command
+MOSS: Execution plan generated (1 step): retry os 3
+MOSS: Run retry with backoff ...
+MOSS: Execution complete.
+sumeru> mission switch to alternate
+MOSS: Execution plan generated (1 step): fallback os|sysinfo
+MOSS: Run fallback alternate chain ...
+MOSS: Execution complete.
+```
 
 ### 3. Voice and situational awareness
 

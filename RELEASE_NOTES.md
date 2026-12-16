@@ -66,6 +66,76 @@ python build.py selftest  # 确认自检全绿
 
 ---
 
+# SUMERU OS v0.4.0 — 发布说明 / Release Notes
+
+> **版本 / Version**：`0.4.0` ｜ **代号 / Codename**：MOSS + Free-LLM Router ｜ **日期 / Date**：2026-12-16
+>
+> 中文版 · [English](#english-v040)
+
+---
+
+## 摘要
+
+v0.4.0 在 v0.3.0 MOSS 常驻智能内核的基础上，接入 **Free-LLM Router（用户自选大模型）**，并把 MOSS 的自然语言意图理解扩展到审计、能力边界、主体、宏与意图列表等元命令。同时完善 CLI 控制层离线自检（guard 黑名单 / 能力越权 / MOSS 理解），保持“零第三方依赖、密钥脱敏、不落审计明文”的安全主张。
+
+## 亮点 Highlights
+
+| # | 能力 | 说明 |
+|---|------|------|
+| 1 | **Free-LLM Router** | `llm` 命令接入 DeepSeek / 智谱 / 通义千问 / Kimi / OpenAI / Groq / Ollama / LM Studio / vLLM / 自定义 OpenAI 兼容端点；配置持久化到 `llm.json`（已入 `.gitignore`），密钥始终脱敏 |
+| 2 | **MOSS 意图扩展** | 自然语言可触发 `audit` / `capabilities` / `agent` / `macro` / `intent` / `llm` 等元命令，理解后经 choke point 执行 |
+| 3 | **CLI 离线自检** | `build.py selftest` 新增 CLI 控制层块：黑名单拦截、越权拒绝、MOSS 自然语言路由，不联网、不落盘 |
+| 4 | **主体与 llm 能力** | `moss` / `agent` 默认拥有 `llm`，`guest` 不拥有；`exec` 仍对非 user 主体禁用，全部走 guard → 能力 → 审计 |
+
+## 新增 Added
+
+- **[`src/llm_router.py`](src/llm_router.py)**：Free-LLM Router 核心模块
+  - `LLMConfig`：预设默认 `<-- llm.json <-- 环境变量`（后者覆盖前者）
+  - `chat()`：零第三方依赖，标准库 `urllib` 调用 OpenAI 兼容 `POST /chat/completions`；未配置时拒绝且不联网
+  - `mask_key()`：密钥仅保留首尾，屏幕与审计始终脱敏
+  - `self_test()`：配置往返 / 环境覆盖 / 未配置拒绝 / 密钥脱敏（均不发起真实网络请求）
+- **CLI 新入口**（[`src/osctl.py`](src/osctl.py)）：`llm | llm providers | llm set ... | llm unset header | llm test | llm ask | llm reset`
+- **MOSS 意图规则扩展**（[`src/moss.py`](src/moss.py)）：新增 `audit` / `capabilities` / `agent` / `macro` / `intent` / `llm` 的中英规则；`osctl._dispatch_resolved` 接通这些 meta 意图
+- **构建自检扩展**（[`build.py`](build.py)）：`selftest` 新增 CLI 控制层块（guard 黑名单 / 能力越权 / MOSS 理解）
+
+## 变更 Changed
+
+- [`src/config.py`](src/config.py)：`OS_VERSION` `0.3.0` → `0.4.0`
+- [`src/agent.py`](src/agent.py)：`moss` / `agent` 默认能力集加入 `llm`；`guest` 保持仅 `help`/`lang`
+- [`src/moss.py`](src/moss.py)：`understand()` 新增 6 条 meta 规则；`plan()` 规划器未变（仍为确定性规则，不调用 LLM）
+- [`src/osctl.py`](src/osctl.py)：`dispatch()` 的 meta 分发新增 audit / capabilities / agent / macro / intent / llm
+- [`build.py`](build.py)：`selftest` 新增 `ctl` 自检块；`RETURN` 条件加入 `c_ok`
+- [`README.md`](README.md) / [`README_EN.md`](README_EN.md)：Free-LLM Router 章节已于 v0.4.0 补全，与代码保持一致
+
+## 安全 Security
+
+- `llm` 不走通用 `guard()` 黑名单（避免提示词中 `rm -rf` 等子串被误拦），但受两层约束：**能力边界**（`moss`/`agent` 有、`guest` 无，越权拒绝并审计）与 **审计**（明文密钥与提示词内容不落盘，仅记录动作与提示词长度）
+- `exec`、NL 解析命令、`mission` 每一步、以及新接入的 `llm` 动作，**全部**经 `engine.dispatch_atom` 单一 choke point（guard → 能力 → 审计）
+- AI 主体（`moss` / `agent`）权力与责任对等：越权调用被拒并写入 `build/audit.log`，可追溯
+
+## 验证 Verification
+
+- `python build.py selftest`：**全部通过**（codeflow + 6 组合子 + pipe_var / guard / capability / dsl_parse + agent + MOSS 12 项 + llm + CLI 控制层 ctl）
+- `python build.py rebuild`：引导扇区 512 字节、`verify`（引导签名 / ISO 描述符 / El Torito 校验和 / 代码流往返）全通过
+- 双语冒烟：中文 `llm` / `status` / `mission` 与英文对应命令在各语言下正确本地化
+
+## 升级 Upgrade
+
+```bash
+python build.py rebuild   # 清理后重新构建，镜像写入 v0.4.0
+python build.py selftest  # 确认自检全绿
+```
+
+无破坏性变更：已知 CLI 命令行为不变；唯一行为差异是未知输入可被理解为 `audit`/`capabilities`/`agent`/`macro`/`intent`/`llm` 等元命令。
+
+## 已知限制 Known Limitations
+
+- NL 意图为**确定性规则引擎**而非大模型：覆盖中/英常见动词短语，不在规则内的目标会明确告知“无法分解”，不会臆测执行
+- `llm` 是用户显式触发的可选能力，MOSS 的 `understand()` / `plan()` 仍保持离线确定性，不调用 LLM
+- 512B 引导扇区无法嵌入中文字体，开机 banner 为英文——刻意的最小内核边界，非疏漏
+
+---
+
 <a id="english"></a>
 ## English
 
@@ -127,4 +197,71 @@ No breaking changes: known CLI commands behave identically; the only behavioral 
 ### Known Limitations
 
 - NL intent is a **deterministic rule engine**, not an LLM: it covers common zh/en verb phrases; goals outside the rules are explicitly reported as "cannot be decomposed" rather than guessed at
+- A 512B sector cannot embed a Chinese font, so the boot banner is English — a deliberate minimal-kernel boundary, not an oversight
+
+---
+
+<a id="english-v040"></a>
+## English
+
+> **Version**: `0.4.0` ｜ **Codename**: MOSS + Free-LLM Router ｜ **Date**: 2026-12-16
+
+### Summary
+
+v0.4.0 builds on the v0.3.0 MOSS resident intelligence kernel by integrating the **Free-LLM Router** (user-selectable LLM access) and extending MOSS's natural-language intent understanding to meta commands such as audit, capabilities, agent, macro, intent and llm. It also adds offline CLI control-layer self-tests (guard blacklist, capability denial, MOSS understanding), keeping the security claim: zero third-party dependencies, masked keys, no plaintext secrets logged.
+
+### Highlights
+
+| # | Capability | Description |
+|---|-----------|-------------|
+| 1 | **Free-LLM Router** | `llm` command connects to DeepSeek / Zhipu / Qwen / Kimi / OpenAI / Groq / Ollama / LM Studio / vLLM / any OpenAI-compatible endpoint; config persists to `llm.json` (gitignored), keys always masked |
+| 2 | **MOSS intent extended** | Natural language can trigger `audit` / `capabilities` / `agent` / `macro` / `intent` / `llm` meta commands, executed through the choke point |
+| 3 | **CLI offline self-test** | `build.py selftest` gains a CLI control-layer block: blacklist interception, capability denial, MOSS NL routing — no network, no disk writes |
+| 4 | **Subjects & llm capability** | `moss` / `agent` subjects have `llm` by default, `guest` does not; `exec` remains denied for non-user subjects; everything goes through guard → capability → audit |
+
+### Added
+
+- **[`src/llm_router.py`](src/llm_router.py)**: Free-LLM Router core module
+  - `LLMConfig`: preset defaults `<-- llm.json <-- environment variables` (latter overrides)
+  - `chat()`: zero third-party dependency, stdlib `urllib` calling OpenAI-compatible `POST /chat/completions`; unconfigured calls are refused without network access
+  - `mask_key()`: keys show only head/tail, screen and audit always masked
+  - `self_test()`: config round-trip / env override / unconfigured denial / key masking — all without real network requests
+- **New CLI entries** ([`src/osctl.py`](src/osctl.py)): `llm | llm providers | llm set ... | llm unset header | llm test | llm ask | llm reset`
+- **MOSS intent rule extension** ([`src/moss.py`](src/moss.py)): new `audit` / `capabilities` / `agent` / `macro` / `intent` / `llm` zh/en rules; `osctl._dispatch_resolved` wires these meta intents
+- **Build self-test extension** ([`build.py`](build.py)): `selftest` gains a CLI control-layer block (guard blacklist / capability denial / MOSS understanding)
+
+### Changed
+
+- [`src/config.py`](src/config.py): `OS_VERSION` `0.3.0` → `0.4.0`
+- [`src/agent.py`](src/agent.py): `moss` / `agent` default capability set gains `llm`; `guest` stays `help`/`lang` only
+- [`src/moss.py`](src/moss.py): `understand()` gains 6 new meta rules; `plan()` unchanged (deterministic rule engine, no LLM calls)
+- [`src/osctl.py`](src/osctl.py): `dispatch()` meta dispatch gains audit / capabilities / agent / macro / intent / llm
+- [`build.py`](build.py): `selftest` gains `ctl` self-test block; return condition includes `c_ok`
+- [`README.md`](README.md) / [`README_EN.md`](README_EN.md): Free-LLM Router section completed in v0.4.0, in sync with code
+
+### Security
+
+- `llm` does **not** go through the generic `guard()` blacklist (to avoid blocking prompts containing `rm -rf` substrings), but is bound by two layers: **capability boundary** (`moss`/`agent` have it, `guest` does not; unauthorized calls denied and audited) and **audit** (plaintext keys and prompt content never written to disk; only action and prompt length are logged)
+- `exec`, NL-resolved commands, every `mission` step, and the new `llm` action **all** funnel through `engine.dispatch_atom` — one choke point (guard → capability → audit)
+- AI subjects (`moss` / `agent`) have power and accountability symmetric: unauthorized calls are denied and written to `build/audit.log`, fully traceable
+
+### Verification
+
+- `python build.py selftest`: **all checks PASS** (codeflow + six combinators + pipe_var / guard / capability / dsl_parse + agent + MOSS 12 items + llm + CLI control layer ctl)
+- `python build.py rebuild`: 512-byte boot sector; `verify` (boot signature / ISO descriptor / El Torito checksum / codeflow round-trip) all pass
+- Bilingual smoke: Chinese `llm` / `status` / `mission` and English counterparts render correctly in each locale
+
+### Upgrade
+
+```bash
+python build.py rebuild   # clean then rebuild, images written with v0.4.0
+python build.py selftest  # confirm all self-tests green
+```
+
+No breaking changes: known CLI commands behave identically; the only behavioral difference is that unknown input can be understood as `audit` / `capabilities` / `agent` / `macro` / `intent` / `llm` meta commands.
+
+### Known Limitations
+
+- NL intent is a **deterministic rule engine**, not an LLM: it covers common zh/en verb phrases; goals outside the rules are explicitly reported as "cannot be decomposed" rather than guessed at
+- `llm` is an explicit, user-triggered optional capability; MOSS's `understand()` / `plan()` remain offline deterministic and do not call the LLM
 - A 512B sector cannot embed a Chinese font, so the boot banner is English — a deliberate minimal-kernel boundary, not an oversight

@@ -138,6 +138,24 @@ class Moss:
         (["黑名单", "危险命令"],
          ["blacklist", "dangerous command"],
          "meta", "blacklist"),
+        (["审计日志", "查看审计", "审计记录"],
+         ["audit", "audit log", "audit trail"],
+         "meta", "audit"),
+        (["我的权限", "能力边界", "可执行命令", "我能执行什么"],
+         ["capabilities", "permissions", "my permissions", "capability"],
+         "meta", "capabilities"),
+        (["主体", "智能体", "当前主体", "查看主体"],
+         ["agent", "subject", "list agent", "list subject"],
+         "meta", "agent"),
+        (["宏列表", "组合宏", "可用宏"],
+         ["macro", "macro list", "list macro"],
+         "meta", "macro"),
+        (["意图列表", "可用意图", "内置意图"],
+         ["intent list", "list intent", "available intent"],
+         "meta", "intent"),
+        (["大模型", "llm", "模型接入", "llm 配置", "llm 测试"],
+         ["llm", "llm providers", "llm test", "llm config"],
+         "meta", "llm"),
     ]
 
     def understand(self, line: str) -> dict:
@@ -187,6 +205,24 @@ class Moss:
         (["稳健", "重试", "可靠地列", "稳定列目录"],
          ["robust", "retry", "reliable list"],
          lambda: {"intent": "robust_ls"}),
+        (["条件", "如果是", "windows 则", "否则", "平台分支"],
+         ["conditional", "if windows", "platform branch", "then else"],
+         lambda: {
+             "steps": ["os", "sysinfo"],
+             "spec": "if os=windows then sysinfo else os",
+         }),
+        (["重试", "反复尝试", "多次尝试"],
+         ["retry", "retry command", "attempt again"],
+         lambda: {
+             "steps": ["os"],
+             "spec": "retry os 3",
+         }),
+        (["回退", "备用", "主链失败", "切换备用"],
+         ["fallback", "backup", "alternate", "switch to alternate"],
+         lambda: {
+             "steps": ["os"],
+             "spec": "fallback os|sysinfo",
+         }),
     ]
 
     # 通用动词抽取：目标里零散出现的已知命令，按出现顺序串成顺序链
@@ -196,12 +232,30 @@ class Moss:
         (["列目录", "列出文件", "列一下"], ["list", "ls", "dir"], "ls .", "列出当前目录"),
     ]
 
-    # 步骤旁白：命令 -> 中英动词短语，供 mission 逐步执行时按语言渲染
+    # 步骤旁白：命令 / 组合子 spec -> 中英动词短语，供 mission 逐步执行时按语言渲染
     STEP_NARR = {
         "os": {"zh": "识别平台适配器", "en": "detect platform adapter"},
         "sysinfo": {"zh": "读取系统信息", "en": "read system information"},
         "ls .": {"zh": "列出工作目录", "en": "list working directory"},
+        "conditional": {"zh": "执行平台条件分支", "en": "run platform conditional branch"},
+        "retry": {"zh": "执行失败重试", "en": "run retry with backoff"},
+        "fallback": {"zh": "执行备用回退链", "en": "run fallback alternate chain"},
     }
+
+    def combinator_text(self, spec: str) -> str:
+        """把组合子 DSL 映射为旁白关键词，用于 mission 步骤提示。"""
+        head = spec.strip().split(None, 1)[0].lower() if spec.strip() else ""
+        if head == "if":
+            key = "conditional"
+        elif head == "retry":
+            key = "retry"
+        elif head in ("fallback", "fb"):
+            key = "fallback"
+        else:
+            key = None
+        if key:
+            return self.STEP_NARR.get(key, {}).get(self.lang, key)
+        return spec
 
     def step_text(self, cmd: str) -> str:
         return self.STEP_NARR.get(cmd, {}).get(self.lang, cmd)
