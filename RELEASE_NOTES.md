@@ -265,3 +265,69 @@ No breaking changes: known CLI commands behave identically; the only behavioral 
 - NL intent is a **deterministic rule engine**, not an LLM: it covers common zh/en verb phrases; goals outside the rules are explicitly reported as "cannot be decomposed" rather than guessed at
 - `llm` is an explicit, user-triggered optional capability; MOSS's `understand()` / `plan()` remain offline deterministic and do not call the LLM
 - A 512B sector cannot embed a Chinese font, so the boot banner is English — a deliberate minimal-kernel boundary, not an oversight
+
+---
+
+<a id="english-v041"></a>
+## v0.4.1 — Mission Intelligence Update
+
+> **Version**: `0.4.1` ｜ **Codename**: Mission Intelligence Update ｜ **Date**: 2026-12-16
+>
+> English edition only (per release policy).
+
+### Summary
+
+v0.4.1 is an iteration on top of the v0.4.0 codebase, focused on making `mission <goal>` safer, more observable, and more capable. It adds a non-destructive dry-run mode, optional LLM-assisted planning under a strict whitelist, ephemeral capability tokens that exist only for the duration of a mission, and combinator-pattern recognition in the planner. The Free-LLM Router gains offline mock tests, and the project is now licensed under MIT.
+
+### Highlights
+
+| # | Capability | Description |
+|---|-----------|-------------|
+| 1 | **Mission dry-run** | `mission --dry-run <goal>` renders the plan and writes an audited `PLAN ...` entry without executing any command |
+| 2 | **LLM-assisted planning** | When deterministic rules cannot decompose a goal and an LLM is configured, MOSS may request a whitelisted plan line (`intent=` / `spec=` / `steps=` with allowed verbs/DSL); it still passes through the engine choke point (guard → capability → audit) |
+| 3 | **Ephemeral capability tokens** | `mission` temporarily grants only the verbs inferred from the plan and clears them after execution — least privilege, time-boxed |
+| 4 | **Combinator pattern planning** | The planner recognizes conditional → `if`, retry → `retry`, fallback → `fallback`, otherwise falls back to verb-order extraction into a `seq` chain |
+| 5 | **Offline LLM mock tests** | `self_test` now covers mocked chat request / HTTP error / URL error — no real network calls |
+| 6 | **MIT License** | Project relicensed under MIT (Copyright mhtvu02@163.com) |
+
+### Added
+
+- **`mission --dry-run <goal>`** ([`src/osctl.py`](src/osctl.py), [`src/moss.py`](src/moss.py)): preview-only planning with an auditable plan entry; zero commands executed.
+- **LLM-assisted planning hook** ([`src/moss.py`](src/moss.py)): opt-in, whitelist-constrained plan lines; every generated step is still validated by `dispatch_atom`.
+- **Ephemeral tokens** ([`src/agent.py`](src/agent.py)): time-boxed capability grants scoped to a single mission, revoked automatically on completion.
+- **Offline LLM mock tests** ([`src/llm_router.py`](src/llm_router.py)): `chat_mock_request`, `chat_mock_http_error`, `chat_mock_url_error`.
+- **`LICENSE`**: MIT, copyright mhtvu02@163.com.
+
+### Changed
+
+- [`src/moss.py`](src/moss.py): planner gains combinator-pattern recognition and an optional LLM-assisted path; dry-run mode added.
+- [`src/osctl.py`](src/osctl.py): `mission` accepts `--dry-run`; meta dispatch and narration updated.
+- [`src/agent.py`](src/agent.py): capability model gains ephemeral grant/revoke.
+- [`build.py`](build.py): self-test suite extended with LLM mock cases and CLI control-layer checks.
+- CI workflow removed so contributors can push without the `workflow` scope.
+
+### Security
+
+- Dry-run executes **no** commands; it only writes an audited plan entry.
+- LLM-assisted plans are **whitelist-constrained** (`intent=` / `spec=` / `steps=` with allowed verbs/DSL) and cannot bypass the choke point.
+- Ephemeral tokens are the **minimum verb set** inferred from the plan and are cleared after execution; no standing privilege escalation.
+
+### Verification
+
+- `python build.py selftest`: all checks PASS (codeflow + six combinators + guard/capability/DSL + agent + MOSS 12 items + LLM 13 items incl. 3 mocks + CLI ctl).
+- `python build.py rebuild`: 512-byte boot sector, 51200-byte / 25-sector ISO; `verify` (boot signature / ISO descriptors / El Torito checksum / codeflow round-trip) all PASS.
+- Bilingual smoke: Chinese and English `mission --dry-run`, `status`, `mission` narration render correctly in each locale.
+
+### Upgrade
+
+```bash
+python build.py rebuild
+python build.py selftest
+```
+
+No breaking changes: all known CLI commands behave identically; `mission` gains an optional `--dry-run` flag and richer planning.
+
+### Known Limitations
+
+- LLM-assisted planning is opt-in and requires a configured provider; without one, MOSS remains fully offline and deterministic.
+- A 512B sector cannot embed a Chinese font, so the boot banner is English — a deliberate minimal-kernel boundary, not an oversight.
