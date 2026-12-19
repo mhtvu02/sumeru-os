@@ -52,27 +52,33 @@ SUMERU 的 512 字节引导核与 50 KB 镜像，是对这一主张的最小验�
 ## 项目结构
 
 ```
-G:\os\
-├── README.md             本文档（中英双语，锚点切换）
-├── build.py              构建 / 校验 / 自检 / 控制层入口
-├── src\
+SUMERU/
+├── README.md             英文文档
+├── README_CN.md          中文文档
+├── build.py              构建 / 校验 / 自检 / 测试 / 控制层入口
+├── .editorconfig         UTF-8 编辑器默认配置
+├── src/
 │   ├── config.py         系统身份、版本、代码流密钥
+│   ├── console.py        跨平台 UTF-8 控制台/标准流修正
 │   ├── codeflow.py       专有"代码流"编解码器
 │   ├── bootloader.py     纯 Python 手写 x86 实模式引导扇区
 │   ├── iso9660.py        ISO9660 + El Torito 打包器
 │   ├── osctl.py          跨平台 CLI 控制层（中英双语）
 │   ├── control.py        创新组合控制引擎（六类组合子）
-│   ├── agent.py          Agent 身份 / 能力边界 / 委托链 / 审计
-│   ├── moss.py           MOSS 常驻智能内核：NL 意图 / 人格旁白 / 自主编排
+│   ├── agent.py          Agent 身份 / 作用域能力 / 委托链 / 哈希链审计
+│   ├── moss.py           MOSS 常驻智能内核：NL 意图 / 人格旁白 / DAG 编排
 │   └── llm_router.py     Free-LLM Router：多厂商 LLM 接入（零依赖 / 密钥脱敏）
-├── build\                中间产物（boot.bin, kernel.stream, audit.log）
-└── dist\                 可引导镜像（SUMERU.iso, SUMERU.img）
+├── tests/
+│   └── test_system.py    标准库 unittest 回归测试
+├── build/                中间产物（boot.bin, kernel.stream, audit.log）
+└── dist/                 可引导镜像（SUMERU.iso, SUMERU.img）
 ```
 
 ## 快速开始
 
 ```bash
-python build.py selftest    # 代码流 + 组合引擎 + Agent + MOSS 自检
+python build.py selftest    # 代码流 + 组合引擎 + Agent + MOSS + LLM 自检
+python build.py test        # tests/ 标准库 unittest 回归测试
 python build.py build       # 构建镜像
 python build.py verify      # 字节级校验
 python build.py ctl [zh|en] # 进入 CLI 控制层（交互 REPL）
@@ -93,6 +99,8 @@ sumeru> lang zh      # 切换回中文
 ```
 
 提示、帮助文本与系统信息标签均随所选语言变化。
+
+Windows 下启动时会自动把控制台代码页与标准输入输出统一为 UTF-8（见 src/console.py），因此中文提示、构建校验输出和交互输入不再乱码。
 
 ## 创新组合控制
 
@@ -145,12 +153,12 @@ SUMERU 把开篇的主张落到代码里：智能体不再复用用户的全部�
 
 所有动作命令（`os`/`sysinfo`/`ls`/`exec`，以及宏、意图内部的原子命令）统一经过 `dispatch_atom` choke point，顺序为：
 
-1. `guard()` 黑名单拦截（`rm -rf` / `format` / `del /f` / `shutdown` / `mkfs`）；
-2. 能力边界检查（当前主体是否允许该命令动词）；
+1. `guard()` 黑名单拦截（`rm -rf` / `rm -fr` / `format` / `del /f` / `shutdown` / `mkfs` / PowerShell 递归删除等）；
+2. 能力边界检查（当前主体是否允许该命令动词，并校验 `ls:.` 这类资源作用域）；
 3. 执行；
-4. 写入审计（谁、委托链、命令、是否成功、备注）。
+4. 写入审计（谁、委托链、命令、是否成功、备注、决策），并生成 SHA-256 哈希链。
 
-因此 `exec` 已无法绕过安全检查——这是 v0.2.0 关闭的关键缺口。
+因此 `exec` 已无法绕过安全检查——这是 v0.2.0 关闭的关键缺口；v0.5.0 又补上了**资源作用域**与**委托衰减**：子主体不能借委托获得父主体没有的权限。
 
 ### 默认主体
 
@@ -160,19 +168,44 @@ SUMERU 把开篇的主张落到代码里：智能体不再复用用户的全部�
 | `agent` | assistant | 只读 + 编排（`os`/`sysinfo`/`ls`/`macro`/`intent`…），**禁止 `exec`** |
 | `guest` | untrusted | 仅 `help`/`lang` |
 
+### 细粒度能力：动词 + 资源作用域
+
+能力项可写成 `动词:作用域`。对路径命令（`ls`/`dir`/`cat`…），作用域按目录包含关系判断；对 `exec`，作用域是允许调用的程序名：
+
+```
+sumeru> agent create reader helper ls:./src delegate user
+sumeru> agent switch reader
+sumeru> ls ./src              # 允许：位于 src 内
+sumeru> ls .                  # 拒绝：越出授权目录
+sumeru> agent create echoer helper exec:echo delegate user
+sumeru> exec echo hi          # 允许：程序名 echo
+sumeru> exec calc             # 拒绝：程序名越界
+```
+
+委托遵循**不放大原则**：子主体能力不能超过委托方；父主体撤销能力会级联到所有后代；即使 `user` 是全权主体，也可用 `agent revoke user exec` 显式撤销单项能力（临时令牌不能覆盖显式撤销）。
+
+### 可验证审计：哈希链 + 尾部锚点
+
+每条新审计记录包含 `seq` / `prev` / `hash`（SHA-256），形成哈希链；同目录 `audit.log.head` 记录最后一条的序号与哈希。`audit verify` 能发现中间记录被改写、重排或整段日志被截断。旧版无哈希记录会标记为 `legacy`，仍可读取但不参与新链校验。
+
 ### 命令
 
 ```
 sumeru> agent                 查看当前主体（身份 / 能力 / 委托链）
-sumeru> agent list            列出所有主体
+sumeru> agent list            列出所有主体及委托链
+sumeru> agent tree            以树形展示委托关系
 sumeru> agent switch agent    切换当前主体
 sumeru> agent create bot helper ls,os delegate user
                               注册主体 bot：角色 helper，能力 ls+os，委托自 user
-sumeru> agent revoke bot os   撤销主体 bot 的 os 权限（可撤销单项能力）
-sumeru> capabilities          查看当前主体可执行的命令
+sumeru> agent grant bot sysinfo   向主体追加能力（仍受父能力约束）
+sumeru> agent revoke bot os   撤销 os 权限（级联到后代）
+sumeru> agent restore bot os  恢复被显式撤销的能力
+sumeru> capabilities          查看当前主体可执行的命令（含作用域/临时令牌）
 sumeru> audit [n]             查看最近 n 条审计（默认 20）
+sumeru> audit verify          校验审计哈希链与尾部锚点
+sumeru> audit stats           审计统计（总数/成功/失败/拒绝/按主体）
 sumeru> audit agent bot       按主体过滤审计记录
-sumeru> audit cmd ls          按命令过滤审计记录
+sumeru> audit cmd ls          按命令前缀过滤审计记录
 sumeru> audit deny            仅显示被拒绝的记录
 ```
 
@@ -241,7 +274,13 @@ MOSS: 已生成执行计划（3 步）：seq os|sysinfo|ls .
 （预演模式：不执行任何命令，仍受 guard/capability 审计约束）
   -> spec: seq os|sysinfo|ls .
   -> steps: os | sysinfo | ls .
+  -> dag:
+     n1: os  (deps=-)
+     n2: sysinfo  (deps=-)
+     n3: ls .  (deps=-)
 ```
+
+三项只读检查在 DAG 中互不依赖，`mission` 会按拓扑层并发执行；条件/重试/回退等组合子计划则仍以单条组合子 spec 执行。
 
 规划器先匹配富模式（全面检查 → 三步体检；报告 → `report` 意图；探针 → `probe` 意图；稳健 → `robust_ls` 意图），也匹配组合子模式（条件分支 → `if`；重试 → `retry`；备用回退 → `fallback`），否则退化为通用动词抽取（按目标中动词出现顺序串成顺序链），无法分解则明确告知。
 
@@ -285,7 +324,7 @@ sumeru> audit 3
 512 字节引导扇区仍严格不越界，开机 banner 已更新为：
 
 ```
-SUMERU OS 0.4.0 - MOSS ONLINE
+SUMERU OS 0.5.0 - MOSS ONLINE
 resident intelligence kernel ready
 ```
 
@@ -361,6 +400,8 @@ sumeru> llm reset          # 清除配置（环境变量仍生效）
 
 | 版本 | 日期 | 代号 | 关键变化 |
 |---|---|---|---|
+| v0.5.0 | 2026-12-19 | Trusted Delegation Update | 资源作用域能力（`ls:dir`/`exec:prog`）；委托不放大与级联撤销；可验证审计哈希链 + 尾部锚点；`audit verify/stats`、`agent tree/grant/restore`；计划白名单防注入；Windows UTF-8 输出修复 |
+| v0.5.0 | 2026-12-19 | Trusted Delegation Update | 资源作用域能力（`ls:dir`/`exec:prog`）；委托不放大与级联撤销；可验证审计哈希链 + 尾部锚点；`audit verify/stats`、`agent tree/grant/restore`；计划白名单防注入；Windows UTF-8 输出修复 |
 | v0.4.1 | 2026-12-16 | Mission Intelligence Update | `mission --dry-run` 预演；LLM 辅助规划（白名单）；临时能力令牌；组合子模式识别；3 项 LLM mock 测试；MIT License |
 | v0.4.0 | 2026-12-13 | MOSS + Free-LLM Router | Free-LLM Router 用户自选大模型；MOSS 意图扩展至 meta 命令；CLI 离线自检 |
 | v0.3.0 | 2026-12-13 | MOSS ONLINE | MOSS 常驻智能内核：NL 意图、`mission` DAG、一等主体、`status` 态势 |

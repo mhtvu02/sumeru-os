@@ -52,27 +52,33 @@ SUMERU's 512-byte boot kernel and 50 KB image are the smallest verification of t
 ## Project Structure
 
 ```
-G:\os\
-├── README.md             this document (bilingual, anchor switch)
-├── build.py              build / verify / selftest / control-layer entry
-├── src\
+SUMERU/
+├── README.md             this document (English)
+├── README_CN.md          Chinese translation
+├── build.py              build / verify / selftest / test / control-layer entry
+├── .editorconfig         UTF-8 editor defaults
+├── src/
 │   ├── config.py         identity, version, codeflow key
+│   ├── console.py        cross-platform UTF-8 console/stream fix
 │   ├── codeflow.py       proprietary codeflow codec
 │   ├── bootloader.py     hand-written x86 real-mode boot sector in pure Python
 │   ├── iso9660.py        ISO9660 + El Torito builder
 │   ├── osctl.py          cross-platform CLI control layer (bilingual)
 │   ├── control.py        combinatorial control engine (six combinators)
-│   ├── agent.py          agent identity / capability boundary / delegation chain / audit
-│   ├── moss.py           MOSS resident intelligence kernel: NL intent / voice / orchestration
+│   ├── agent.py          agent identity / scoped capabilities / delegation / audit
+│   ├── moss.py           MOSS resident kernel: NL intent / voice / DAG orchestration
 │   └── llm_router.py     Free-LLM Router: multi-provider LLM access (zero-dep / key masked)
-├── build\                intermediate artifacts (boot.bin, kernel.stream, audit.log)
-└── dist\                 bootable images (SUMERU.iso, SUMERU.img)
+├── tests/
+│   └── test_system.py    stdlib unittest regression suite
+├── build/                intermediate artifacts (boot.bin, kernel.stream, audit.log)
+└── dist/                 bootable images (SUMERU.iso, SUMERU.img)
 ```
 
 ## Quick Start
 
 ```bash
-python build.py selftest    # codeflow + combinator + agent + MOSS self-tests
+python build.py selftest    # codeflow + combinator + agent + MOSS + LLM self-tests
+python build.py test        # stdlib unittest regression suite in tests/
 python build.py build       # build images
 python build.py verify      # byte-level verification
 python build.py ctl [zh|en] # enter CLI control layer (interactive REPL)
@@ -93,6 +99,8 @@ sumeru> lang zh      # switch to Chinese
 ```
 
 All prompts, help text and system-information labels follow the selected language.
+
+On Windows, startup automatically switches the console code page and standard streams to UTF-8 (see src/console.py), so Chinese prompts, build/verify output and interactive input no longer render as mojibake.
 
 ## Boot-Time Keys
 
@@ -156,12 +164,12 @@ SUMERU turns the opening thesis into code: an agent no longer inherits the user'
 
 All action commands (`os`/`sysinfo`/`ls`/`exec`, plus the atoms inside macros and intents) funnel through a single `dispatch_atom` choke point, in this order:
 
-1. `guard()` blacklist interception (`rm -rf` / `format` / `del /f` / `shutdown` / `mkfs`);
-2. capability check (is the current subject allowed this verb?);
+1. `guard()` blacklist interception (`rm -rf` / `rm -fr` / `format` / `del /f` / `shutdown` / `mkfs` / PowerShell recursive delete);
+2. capability check (verb + resource scope such as `ls:.`);
 3. execution;
-4. audit entry (who, delegation chain, command, success, note).
+4. audit entry (who, delegation chain, command, success, note, decision) with a SHA-256 hash chain.
 
-So `exec` can no longer bypass the security checks — the key gap closed in v0.2.0.
+So `exec` can no longer bypass the security checks — the key gap closed in v0.2.0; v0.5.0 adds **resource scopes** and **delegation attenuation**, so a child can never gain authority its delegator does not hold.
 
 ### Default subjects
 
@@ -171,21 +179,46 @@ So `exec` can no longer bypass the security checks — the key gap closed in v0.
 | `agent` | assistant | read-only + orchestration (`os`/`sysinfo`/`ls`/`macro`/`intent`…), **`exec` denied** |
 | `guest` | untrusted | `help`/`lang` only |
 
-### Commands
+### Scoped capabilities and delegation attenuation
+
+A capability item may be written as `verb:scope`. For path verbs (`ls`/`dir`/`cat`…), the scope is checked by directory containment; for `exec`, it is the allowed program name:
 
 ```
+sumeru> agent create reader helper ls:./src delegate user
+sumeru> agent switch reader
+sumeru> ls ./src              # allowed: inside src
+sumeru> ls .                  # denied: outside the granted directory
+sumeru> agent create echoer helper exec:echo delegate user
+sumeru> exec echo hi          # allowed: program echo
+sumeru> exec calc             # denied: program outside the scope
+```
+
+Delegation follows a **no-escalation** rule: a child cannot hold more than its delegator, the parent must exist, and cycles are rejected. Revoking a parent capability cascades to all descendants; even the all-powerful `user` can explicitly revoke one verb with `agent revoke user exec` (ephemeral tokens cannot override an explicit revocation).
+
+### Verifiable audit
+
+Each new audit entry carries `seq`/`prev`/`hash` (SHA-256 chained), and a tail anchor is kept at `build/audit.log.head`. `audit verify` detects modified, reordered or truncated new records; legacy entries without hashes remain readable and are counted separately.
+
+### Commands
+
+`
 sumeru> agent                       show current subject (identity / caps / chain)
-sumeru> agent list                  list all subjects
+sumeru> agent list                  list all subjects and their delegation chains
+sumeru> agent tree                  show the delegation tree
 sumeru> agent switch agent          switch the current subject
 sumeru> agent create bot helper ls,os delegate user
                                     register bot: role helper, caps ls+os, delegated from user
-sumeru> agent revoke bot os           revoke bot's permission on os (revoke a single capability)
+sumeru> agent grant bot sysinfo     append capabilities (still bounded by the parent)
+sumeru> agent revoke bot os         revoke os (cascades to descendants)
+sumeru> agent restore bot os        restore an explicitly revoked capability
 sumeru> capabilities                show commands the current subject may run
-sumeru> audit [n]                     show last n audit entries (default 20)
-sumeru> audit agent bot               filter audit records by subject
-sumeru> audit cmd ls                  filter audit records by command
-sumeru> audit deny                    show only denied records
-```
+sumeru> audit [n]                   show last n audit entries (default 20)
+sumeru> audit verify                verify the audit hash chain and tail anchor
+sumeru> audit stats                 totals / ok / failed / denied / by subject
+sumeru> audit agent bot             filter audit records by subject
+sumeru> audit cmd ls                filter audit records by command prefix
+sumeru> audit deny                  show only denied records
+`
 
 ### Example: delegation chain + denial + audit
 
@@ -243,6 +276,7 @@ Advanced behaviors (still secure/offline-capable):
 - `mission --dry-run <goal>`: show the plan only (writes an audited `PLAN ...` entry; no commands executed).
 - If rules cannot decompose and LLM is configured, MOSS may request a **whitelisted plan line** (`intent=`/`spec=`/`steps=` with allowed verbs/DSL), which is still executed via the engine choke point (guard → capability → audit).
 - **Ephemeral capability tokens**: `mission` temporarily grants only the verbs inferred from the plan and clears them after execution.
+- **Explicit DAG**: plan steps carry node ids and dependencies; independent read-only checks (e.g. `os`, `sysinfo`, `ls .`) run concurrently by topological layer, while conditional/retry/fallback plans stay single combinator specs.
 
 The planner also matches combinator patterns (conditional → `if`; retry → `retry`; fallback → `fallback`), otherwise falls back to generic verb extraction (chaining verbs in order of appearance into a sequence), and states clearly when a goal cannot be decomposed.
 
@@ -286,7 +320,7 @@ sumeru> audit 3
 The 512-byte boot sector stays strictly within budget; the boot banner now reads:
 
 ```
-SUMERU OS 0.4.0 - MOSS ONLINE
+SUMERU OS 0.5.0 - MOSS ONLINE
 resident intelligence kernel ready
 ```
 
@@ -351,6 +385,8 @@ Full release notes are available at [GitHub Releases](https://github.com/mhtvu02
 
 | Version | Date | Codename | Key changes |
 |---|---|---|---|
+| v0.5.0 | 2026-12-19 | Trusted Delegation Update | Scoped capabilities (`ls:dir`/`exec:prog`); no-escalation delegation + cascading revocation; verifiable audit hash chain + tail anchor; `audit verify/stats`, `agent tree/grant/restore`; plan whitelist against injection; Windows UTF-8 output fix |
+| v0.5.0 | 2026-12-19 | Trusted Delegation Update | Scoped capabilities (`ls:dir`/`exec:prog`); no-escalation delegation + cascading revocation; verifiable audit hash chain + tail anchor; `audit verify/stats`, `agent tree/grant/restore`; plan whitelist against injection; Windows UTF-8 output fix |
 | v0.4.1 | 2026-12-16 | Mission Intelligence Update | `mission --dry-run`; whitelisted LLM-assisted planning; ephemeral capability tokens; combinator-pattern planning; 3 LLM mock tests; MIT License |
 | v0.4.0 | 2026-12-13 | MOSS + Free-LLM Router | Free-LLM Router (user-selectable LLM); MOSS intent extended to meta commands; offline CLI self-tests |
 | v0.3.0 | 2026-12-13 | MOSS ONLINE | MOSS resident kernel: NL intent, `mission` DAG, first-class subject, `status` posture |

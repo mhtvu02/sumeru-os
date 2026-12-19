@@ -100,11 +100,21 @@ FAILURE_MODES = {
 
 # 反例与黑名单：危险动作显式拦截（Darwin dim4 检查点 + dim9 黑名单）
 BLACKLIST = [
-    (r"\brm\s+-rf\b", "recursive force delete"),
-    (r"\bformat\b", "disk format"),
-    (r"\bdel\s+/f\b", "forced delete (Windows)"),
+    (r"\brm\s+(?:-[a-z]*[rf][a-z]*\s*)+", "recursive force delete"),
+    (r"\b(?:rd|rmdir)\s+/s\b", "recursive directory delete (Windows)"),
+    (r"\bdel\s+.*(?:/f|/s|/q)\b", "forced/recursive delete (Windows)"),
+    (r"\berase\s+/", "forced delete (Windows)"),
+    (r"\bformat(?:\.[a-z]+)?\b", "disk format"),
+    (r"\bdiskpart\b", "disk partitioning"),
+    (r"\bbcdedit\b", "boot configuration edit"),
     (r"\bshutdown\b", "system shutdown"),
-    (r"\bmkfs\b", "filesystem creation"),
+    (r"\b(?:reboot|poweroff|halt)\b", "system power control"),
+    (r"\bmkfs(?:\.[a-z0-9]+)?\b", "filesystem creation"),
+    (r"\bdd\s+.*of=/dev/", "raw device write"),
+    (r"\bRemove-Item\b.*(?:-Recurse|-Force)", "recursive force delete (PowerShell)"),
+    (r"\b(?:Stop-Computer|Restart-Computer)\b", "system power control (PowerShell)"),
+    (r"\breg\s+delete\b", "registry delete"),
+    (r"\bsc\s+delete\b", "service delete"),
 ]
 
 
@@ -310,6 +320,26 @@ class ControlEngine:
         parts = cmd.strip().split()
         return parts[0].lower() if parts else ""
 
+    def _resource_of(self, cmd):
+        """提取命令的资源作用域对象，供能力边界做细粒度检查。
+
+        - ls/dir/cat/read/write/... 的资源是路径；
+        - exec 的资源是程序名；
+        - 其余动词无资源级约束，返回 None。
+        """
+        parts = cmd.strip().split()
+        if not parts:
+            return None
+        verb = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+        if arg[:1] in ("'", '"'):
+            arg = arg.strip("'\"")
+        if verb in ("ls", "dir", "cat", "read", "write", "cp", "mv", "rm"):
+            return arg or "."
+        if verb == "exec":
+            return arg or None
+        return None
+
     def t(self, key, *args):
         return MSG[self.lang][key] % args if args else MSG[self.lang][key]
 
@@ -331,17 +361,22 @@ class ControlEngine:
         if blocked:
             self.log(reason)
             if self.audit:
-                self.audit.record(agent_name, cmd, False, reason, delegation=chain)
+                self.audit.record(agent_name, cmd, False, reason, delegation=chain,
+                                  decision="deny")
             return Result(False, "", reason)
 
-        # 2) 能力边界：当前主体是否允许该命令动词
+        # 2) 能力边界：当前主体是否允许该命令动词 + 资源作用域
         verb = self._verb_of(cmd)
-        if self.agent is not None and verb and not self.agent.allows(verb):
+        resource = self._resource_of(cmd)
+        if self.agent is not None and verb and not self.agent.allows(verb, resource):
             deny_note = "denied: capability" if self.lang == "en" else "拦截: 越权"
             reason = self.t("cap_denied", agent_name, verb)
+            if resource:
+                reason += " [resource=%s]" % resource
             self.log(reason)
             if self.audit:
-                self.audit.record(agent_name, cmd, False, deny_note, delegation=chain)
+                self.audit.record(agent_name, cmd, False, deny_note, delegation=chain,
+                                  decision="deny")
             return Result(False, "", reason)
 
         # 3) 分发执行
@@ -354,11 +389,14 @@ class ControlEngine:
             low = (out or "").lower()
             ok = not (low.startswith("unknown command") or low.startswith("未知命令"))
             if self.audit:
-                self.audit.record(agent_name, cmd, ok, "" if ok else "unknown", delegation=chain)
+                self.audit.record(agent_name, cmd, ok, "" if ok else "unknown",
+                                  delegation=chain,
+                                  decision="allow" if ok else "fail")
             return Result(ok, out or "(empty)", "" if ok else out)
         except Exception as e:
             if self.audit:
-                self.audit.record(agent_name, cmd, False, "exception: %s" % e, delegation=chain)
+                self.audit.record(agent_name, cmd, False, "exception: %s" % e,
+                                  delegation=chain, decision="error")
             return Result(False, "", str(e))
 
     def eval_predicate(self, pred, pipe=""):
@@ -540,7 +578,11 @@ class ControlEngine:
             return "OK:" + cmd
         ge = ControlEngine(g_dispatch, type("A", (), {"name": "windows"})(), lang="en")
         gr = ge.dispatch_atom("rm -rf /tmp")
-        checks.append(("guard", not gr.ok and not blocked_calls))
+        gr2 = ge.dispatch_atom("rm -fr /tmp")
+        gr3 = ge.dispatch_atom("powershell Remove-Item x -Recurse -Force")
+        safe = ge.dispatch_atom("rm onefile.txt")
+        checks.append(("guard", not gr.ok and not gr2.ok and not gr3.ok
+                       and safe.ok and blocked_calls == ["rm onefile.txt"]))
 
         # 验证能力边界：非全权主体被拒绝
         try:

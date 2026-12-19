@@ -4,17 +4,23 @@
   python build.py build       构建 boot.bin / kernel.stream / SUMERU.iso / SUMERU.img
   python build.py verify      仅校验已有产物
   python build.py selftest    运行代码流 + 组合引擎 + Agent 自检
+  python build.py test        运行 tests/ 标准库 unittest 回归测试
   python build.py ctl [zh|en] 进入跨平台 CLI 控制层（交互 REPL）
   python build.py rebuild     清理后重新构建
   python build.py clean       清理 build/ 与 dist/
 """
 
+import json
 import os
 import shutil
 import struct
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+
+from console import enable_utf8
+
+enable_utf8()
 
 import config
 import codeflow
@@ -83,7 +89,7 @@ def build():
     print("  ISO image   : %d bytes (%d sectors)" % (len(image), layout["total_sectors"]))
     print("  ISO path    : %s" % iso_path)
     print("  IMG path    : %s" % img_path)
-    verify(detail=True)
+    return verify(detail=True)
 
 
 def verify(detail=False):
@@ -158,19 +164,71 @@ def selftest():
     # Agent 模型自检：注册表 / 能力边界 / 委托链 / 审计持久化往返
     a_ok = True
     try:
-        from agent import reset_registry, register_agent, get_agent, AuditLog
+        from agent import (reset_registry, register_agent, get_agent, AuditLog,
+                           DelegationError)
         reset_registry()
         a_ok &= get_agent("user").allows("exec")
         a_ok &= not get_agent("guest").allows("exec")
         register_agent("sub", "worker", ["ls"], delegate_of="agent")
         a_ok &= get_agent("sub").delegation_chain() == ["agent", "sub"]
+        # 不放大：agent 无 exec，不能委托出 exec
+        try:
+            register_agent("bad", "worker", ["exec"], delegate_of="agent")
+            a_ok = False
+        except DelegationError:
+            pass
+        # 级联撤销：父主体失去 ls，后代同步失去
+        register_agent("p", "parent", ["ls", "os"])
+        register_agent("c", "child", ["ls"], delegate_of="p")
+        get_agent("p").revoke("ls")
+        a_ok &= not get_agent("c").allows("ls")
+        # 全权主体也可显式撤销，且临时令牌不能覆盖
+        get_agent("user").revoke("exec")
+        a_ok &= not get_agent("user").allows("exec")
+        get_agent("user").grant_temp(["exec"])
+        a_ok &= not get_agent("user").allows("exec")
+        get_agent("user").restore("exec")
+        a_ok &= get_agent("user").allows("exec")
+        # 资源作用域能力：ls 只允许 src，exec 只允许 echo
+        register_agent("scoped", "helper", ["ls:src", "exec:echo"], delegate_of="user")
+        a_ok &= get_agent("scoped").allows("ls", "src/agent.py")
+        a_ok &= not get_agent("scoped").allows("ls", ".")
+        a_ok &= get_agent("scoped").allows("exec", "echo")
+        a_ok &= not get_agent("scoped").allows("exec", "calc")
+        # 父主体显式撤销某项能力，不影响子主体申请其他未撤销能力
+        get_agent("user").revoke("exec")
+        register_agent("narrow", "helper", ["ls"], delegate_of="user")
+        a_ok &= get_agent("narrow").allows("ls")
+        get_agent("user").restore("exec")
+        # 审计哈希链：读取往返 + 篡改检测 + 尾部截断检测
         p = os.path.join(BUILD, "selftest.audit.log")
-        if os.path.exists(p):
-            os.remove(p)
-        AuditLog(path=p).record("sub", "ls .", True, delegation=["agent", "sub"])
-        a_ok &= AuditLog(path=p).recent(1)[0]["cmd"] == "ls ."
-        if os.path.exists(p):
-            os.remove(p)
+        for f in (p, p + ".head"):
+            if os.path.exists(f):
+                os.remove(f)
+        log = AuditLog(path=p)
+        log.record("sub", "ls .", True, delegation=["agent", "sub"])
+        log.record("sub", "os", True, delegation=["agent", "sub"])
+        log.record("sub", "sysinfo", True, delegation=["agent", "sub"])
+        a_ok &= AuditLog(path=p).recent(1)[0]["cmd"] == "sysinfo"
+        a_ok &= AuditLog(path=p).verify()[0]
+        lines = open(p, "r", encoding="utf-8").read().splitlines()
+        rec = json.loads(lines[0])
+        rec["cmd"] = "rm -rf /"
+        lines[0] = json.dumps(rec, ensure_ascii=False)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        a_ok &= not AuditLog(path=p).verify()[0]
+        # 恢复原始记录后，删除最后一行应被尾部锚点检出
+        lines = open(p, "r", encoding="utf-8").read().splitlines()
+        rec = json.loads(lines[0])
+        rec["cmd"] = "ls ."
+        lines[0] = json.dumps(rec, ensure_ascii=False)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines[:-1]) + "\n")
+        a_ok &= not AuditLog(path=p).verify()[0]
+        for f in (p, p + ".head"):
+            if os.path.exists(f):
+                os.remove(f)
         print("  %-12s %s" % ("agent", "PASS" if a_ok else "FAIL"))
     except Exception as e:
         a_ok = False
@@ -247,14 +305,28 @@ def selftest():
         c_ok &= ("sysinfo" in out or "系统信息" in out or "Platform" in out or "平台" in out)
         # 清理自检产生的审计日志
         p = os.path.join(BUILD, "selftest_ctl.audit.log")
-        if os.path.exists(p):
-            os.remove(p)
+        for f in (p, p + ".head"):
+            if os.path.exists(f):
+                os.remove(f)
         print("  %-12s %s" % ("ctl", "PASS" if c_ok else "FAIL"))
     except Exception as e:
         c_ok = False
         print("  %-12s FAIL (%s)" % ("ctl", e))
 
     return ok and combo_ok and a_ok and m_ok and l_ok and c_ok
+
+
+def run_tests():
+    """运行标准库 unittest 回归测试（tests/）。"""
+    import unittest
+    start = os.path.join(ROOT, "tests")
+    suite = unittest.defaultTestLoader.discover(start, pattern="test_*.py")
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.wasSuccessful():
+        print("[OK] unittest passed (%d tests)" % result.testsRun)
+        return True
+    print("[FAIL] unittest failed")
+    return False
 
 
 def clean():
@@ -267,7 +339,7 @@ def clean():
 
 def rebuild():
     clean()
-    build()
+    return build()
 
 
 def main():
@@ -275,21 +347,26 @@ def main():
         print(__doc__)
         return
     cmd = sys.argv[1]
+    ok = True
     if cmd == "build":
-        build()
+        ok = build()
     elif cmd == "verify":
-        verify(detail=True)
+        ok = verify(detail=True)
     elif cmd == "selftest":
-        selftest()
+        ok = selftest()
+    elif cmd in ("test", "unittest"):
+        ok = run_tests()
     elif cmd == "ctl":
         lang = sys.argv[2] if len(sys.argv) > 2 else "zh"
         interactive(lang if lang in ("zh", "en") else "zh")
     elif cmd == "clean":
         clean()
     elif cmd == "rebuild":
-        rebuild()
+        ok = rebuild()
     else:
         print("unknown command:", cmd)
+        ok = False
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

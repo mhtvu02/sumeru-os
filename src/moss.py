@@ -20,6 +20,94 @@ import time
 
 MOSS_NAME = "MOSS"
 
+# LLM 辅助规划与 mission 执行共同遵守的最小命令白名单。
+# 任何不在表中的动词都不允许从计划进入 choke point。
+PLAN_ALLOWED_VERBS = ("os", "sysinfo", "ls")
+_ALLOWED_ATOM = re.compile(r"^(?:os|sysinfo|ls(?:\s+\.)?)$", re.IGNORECASE)
+
+
+def keyword_hit(text: str, low: str, keywords) -> bool:
+    """关键词命中判定。
+
+    短英文关键词（如 ls / os / dir）必须整词匹配，避免 "also" 命中 "ls"、
+    "cost" 命中 "os"；中文/长词按子串匹配即可。
+    """
+    for kw in keywords:
+        if not kw:
+            continue
+        if kw.isascii():
+            pattern = r"(?<![a-z0-9])" + re.escape(kw.lower()) + r"(?![a-z0-9])"
+            if re.search(pattern, low):
+                return True
+        elif kw in text:
+            return True
+    return False
+
+
+def make_dag(steps, parallel=False):
+    """把步骤列表转换为显式 DAG。
+
+    parallel=True 时所有节点互不依赖（可并发）；否则按顺序串成依赖链。
+    返回 [{"id": "n1", "cmd": ..., "deps": [...]}, ...]。
+    """
+    nodes = []
+    prev = None
+    for idx, cmd in enumerate(steps, 1):
+        node_id = "n%d" % idx
+        deps = [] if parallel or prev is None else [prev]
+        nodes.append({"id": node_id, "cmd": cmd, "deps": deps})
+        prev = node_id
+    return nodes
+
+
+def validate_plan_spec(spec: str):
+    """校验组合子 DSL 只包含白名单命令与受支持前缀，返回 (ok, reason)。"""
+    if not spec or not isinstance(spec, str):
+        return False, "empty spec"
+    spec = spec.strip()
+    if "\n" in spec or "\r" in spec:
+        return False, "multiline spec"
+    head = spec.split(None, 1)[0].lower()
+    if head not in ("seq", "pipe", "parallel", "par", "if", "retry", "fallback", "fb"):
+        return False, "unsupported combinator: %s" % head
+    body = spec.split(None, 1)[1] if len(spec.split(None, 1)) > 1 else ""
+    if head in ("if",):
+        m = re.match(r"^([^\s]+)\s+then\s+(.+?)(?:\s+else\s+(.+))?$", body, re.IGNORECASE)
+        if not m:
+            return False, "invalid conditional"
+        pred = m.group(1).strip()
+        if not re.match(r"^(os=\w+|not_os=\w+|always|never|pipe_empty|pipe_nonempty|contains=\S+)$",
+                        pred, re.IGNORECASE):
+            return False, "unsupported predicate: %s" % pred
+        atoms = [m.group(2).strip(), (m.group(3) or "").strip()]
+        for a in atoms:
+            if a and not _ALLOWED_ATOM.match(a):
+                return False, "command not allowed: %s" % a
+        return True, ""
+    if head in ("retry",):
+        parts = body.split()
+        if not parts:
+            return False, "empty retry"
+        if parts[-1].isdigit():
+            parts = parts[:-1]
+        atom = " ".join(parts).strip()
+        return (True, "") if _ALLOWED_ATOM.match(atom) else (False, "command not allowed: %s" % atom)
+    if head in ("fallback", "fb"):
+        sides = [p.strip() for p in body.split("|", 1)]
+        if len(sides) != 2:
+            return False, "fallback needs two sides"
+        for a in sides:
+            if not _ALLOWED_ATOM.match(a):
+                return False, "command not allowed: %s" % a
+        return True, ""
+    atoms = [p.strip() for p in body.split("|") if p.strip()]
+    if not atoms:
+        return False, "empty chain"
+    for a in atoms:
+        if not _ALLOWED_ATOM.match(a):
+            return False, "command not allowed: %s" % a
+    return True, ""
+
 
 # --------------------------------------------------------------------------- #
 # 嗓音：所有 MOSS 发言集中于此，保持人格一致（冷静、逻辑、克制）
@@ -114,6 +202,9 @@ class Moss:
         (["状态", "现在状态", "系统状态", "态势"],
          ["status", "current status", "situation"],
          "meta", "status"),
+        (["版本", "版本号", "什么版本"],
+         ["version", "what version", "release"],
+         "meta", "version"),
         (["你是谁", "自我介绍", "你叫什么", "介绍一下你自己"],
          ["who are you", "introduce yourself", "what are you", "your name"],
          "meta", "moss_intro"),
@@ -138,6 +229,12 @@ class Moss:
         (["黑名单", "危险命令"],
          ["blacklist", "dangerous command"],
          "meta", "blacklist"),
+        (["验证审计", "校验审计", "审计完整性"],
+         ["verify audit", "audit verify", "audit integrity"],
+         "meta", "audit_verify"),
+        (["审计统计", "审计概况"],
+         ["audit stats", "audit statistics"],
+         "meta", "audit_stats"),
         (["审计日志", "查看审计", "审计记录"],
          ["audit", "audit log", "audit trail"],
          "meta", "audit"),
@@ -178,7 +275,7 @@ class Moss:
                     "narration": self.line(self.say("understand_ok", "lang zh"))}
 
         for zh_kws, en_kws, kind, target in self._RULES:
-            if any(k in text for k in zh_kws) or any(k in low for k in en_kws):
+            if keyword_hit(text, low, zh_kws) or keyword_hit(text, low, en_kws):
                 label = target if kind == "command" else (
                     ("intent " + target) if kind == "intent" else target)
                 return {"kind": kind, "target": target,
@@ -195,6 +292,8 @@ class Moss:
          lambda: {
              "steps": ["os", "sysinfo", "ls ."],
              "spec": "seq os|sysinfo|ls .",
+             # 三项只读检查互不依赖，显式 DAG 允许并发执行
+             "dag": make_dag(["os", "sysinfo", "ls ."], parallel=True),
          }),
         (["平台报告", "生成报告", "出个报告", "写报告"],
          ["report", "platform report", "generate report"],
@@ -202,8 +301,8 @@ class Moss:
         (["并发探针", "探针", "并行探测", "并发检查"],
          ["probe", "parallel probe", "parallel check"],
          lambda: {"intent": "probe"}),
-        (["稳健", "重试", "可靠地列", "稳定列目录"],
-         ["robust", "retry", "reliable list"],
+        (["稳健", "重试列", "重试列表", "可靠地列", "稳定列目录", "可靠列目录"],
+         ["robust", "retry list", "retry ls", "reliable list"],
          lambda: {"intent": "robust_ls"}),
         (["条件", "如果是", "windows 则", "否则", "平台分支"],
          ["conditional", "if windows", "platform branch", "then else"],
@@ -271,7 +370,7 @@ class Moss:
         low = text.lower()
 
         for zh_kws, en_kws, builder in self._GOAL_PATTERNS:
-            if any(k in text for k in zh_kws) or any(k in low for k in en_kws):
+            if keyword_hit(text, low, zh_kws) or keyword_hit(text, low, en_kws):
                 plan = builder()
                 if "intent" in plan:
                     plan["narration"] = self.line(self.say("plan_intent", plan["intent"]))
@@ -280,20 +379,27 @@ class Moss:
                     self.say("plan_generated", len(plan["steps"]), plan["spec"]))
                 return plan
 
-        # 通用抽取：按出现顺序收集已知动词，串成顺序链
+        # 通用抽取：按出现顺序收集已知动词，串成顺序链（去重）
         found = []  # (index, cmd)
+        seen_cmds = set()
         for zh_kws, en_kws, cmd, _narr in self._GENERIC_VERBS:
             for kw in zh_kws + en_kws:
-                idx = low.find(kw.lower())
+                if kw.isascii():
+                    m = re.search(r"(?<![a-z0-9])" + re.escape(kw.lower()) + r"(?![a-z0-9])", low)
+                    idx = m.start() if m else -1
+                else:
+                    idx = text.find(kw)
                 if idx >= 0:
-                    found.append((idx, cmd))
+                    if cmd not in seen_cmds:
+                        found.append((idx, cmd))
+                        seen_cmds.add(cmd)
                     break
         if found:
             found.sort(key=lambda x: x[0])
             steps = [c for _, c in found]
             spec = "seq " + "|".join(steps)
             return {"narration": self.line(self.say("plan_generated", len(steps), spec)),
-                    "steps": steps, "spec": spec}
+                    "steps": steps, "spec": spec, "dag": make_dag(steps)}
 
         # 规则无法分解时，尝试 LLM 辅助规划（可选，失败则回退为空）
         llm_plan = self._llm_plan_assist(goal)
@@ -340,18 +446,26 @@ class Moss:
                 return {"intent": name, "narration": self.line(
                     self.say("plan_intent", name) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
         if line.startswith("spec="):
-            spec = line.split("=", 1)[1].strip()
-            # 严格白名单校验
-            if spec.startswith(("seq ", "pipe ", "parallel ", "if ", "retry ", "fallback ")):
+            spec = line.split("=", 1)[1].strip()[:200]
+            okv, _reason = validate_plan_spec(spec)
+            # 严格白名单校验：不是"以 seq 开头"就算通过，每个原子命令都必须合法
+            if okv:
                 return {"spec": spec, "steps": ["os"], "narration": self.line(
                     self.say("plan_generated", 1, spec) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
         if line.startswith("steps="):
             cmds_str = line.split("=", 1)[1].strip()
-            cmds = [c.strip() for c in cmds_str.split(";") if c.strip() in ("os", "sysinfo", "ls .")]
+            cmds = [c.strip() for c in cmds_str.split(";")
+                    if c.strip() in ("os", "sysinfo", "ls", "ls .")]
+            cmds = ["ls ." if c == "ls" else c for c in cmds]
             if cmds:
                 spec = "seq " + "|".join(cmds)
-                return {"steps": cmds, "spec": spec, "narration": self.line(
-                    self.say("plan_generated", len(cmds), spec) + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
+                okv, _reason = validate_plan_spec(spec)
+                if okv:
+                    return {"steps": cmds, "spec": spec,
+                            "dag": make_dag(cmds),
+                            "narration": self.line(
+                                self.say("plan_generated", len(cmds), spec)
+                                + (" (LLM-assisted)" if lang == "en" else "（LLM 辅助）"))}
         return None
 
     # ----- 态势 ----- #
@@ -380,11 +494,17 @@ class Moss:
             "  current subject: %s [%s]  chain: %s" % (
                 agent.name if agent else "-", agent.role if agent else "-", chain))
         lines.append("  %s" % cap_line)
-        recs = audit.recent(5) if audit else []
-        lines.append(("  最近审计: 共记录 %d 条，最近 %d 条如上" % (
-            len(audit.records) if audit else 0, min(5, len(recs)))) if lang == "zh"
-            else "  recent audit: %d total entries, last %d shown" % (
-                len(audit.records) if audit else 0, min(5, len(recs))))
+        lines.append(("  最近审计: 共记录 %d 条" % (
+            len(audit.records) if audit else 0)) if lang == "zh"
+            else "  recent audit: %d total entries" % (
+                len(audit.records) if audit else 0))
+        if audit:
+            chain_ok, st = audit.verify()
+            lines.append(("  审计完整性: %s（已校验 %d 条）" % (
+                "完整" if chain_ok else "被破坏@%s" % st.get("broken_at"), st["hashed"]))
+                if lang == "zh" else
+                "  audit integrity: %s (%d verified)" % (
+                    "intact" if chain_ok else "BROKEN@%s" % st.get("broken_at"), st["hashed"]))
         self.lang = old
         return "\n".join(lines)
 
@@ -405,6 +525,9 @@ def self_test() -> list:
     checks.append(("nl_en_intent", m_en.understand("do a full system check")["kind"] == "intent"))
     checks.append(("nl_lang_en", m_zh.understand("切换成英文")["target"] == "en"))
     checks.append(("nl_unknown", m_zh.understand("asdkjasdkjas")["kind"] == "unknown"))
+    checks.append(("nl_no_ls_false_positive", m_en.understand("I also need coffee")["kind"] == "unknown"))
+    checks.append(("nl_no_os_false_positive", m_en.understand("the cost is high")["kind"] == "unknown"))
+    checks.append(("nl_audit_verify", m_zh.understand("验证审计")["target"] == "audit_verify"))
 
     # 自主规划：目标 -> 步骤 / 意图
     p1 = m_zh.plan("帮我全面检查系统")
@@ -415,6 +538,14 @@ def self_test() -> list:
     checks.append(("plan_generic", not p3.get("empty") and len(p3.get("steps", [])) >= 2))
     p4 = m_zh.plan("随便聊聊天气")
     checks.append(("plan_empty", p4.get("empty") is True))
+    p5 = m_zh.plan("多次尝试")
+    checks.append(("plan_retry", p5.get("spec") == "retry os 3"))
+
+    # 计划白名单：拒绝非白名单命令、shell 注入与未知组合子
+    checks.append(("plan_spec_valid", validate_plan_spec("seq os|sysinfo|ls .")[0]))
+    checks.append(("plan_spec_reject_exec", not validate_plan_spec("seq os|exec calc")[0]))
+    checks.append(("plan_spec_reject_meta", not validate_plan_spec("seq os; rm -rf /")[0]))
+    checks.append(("plan_spec_reject_head", not validate_plan_spec("evil os")[0]))
 
     # 嗓音不为空
     checks.append(("voice_boot_zh", bool(m_zh.say("boot"))))

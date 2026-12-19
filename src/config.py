@@ -6,7 +6,7 @@
 # 系统身份
 OS_NAME = "SUMERU"
 OS_CN = "须弥"
-OS_VERSION = "0.4.0"
+OS_VERSION = "0.5.0"
 VOLUME_ID = "SUMERU_OS"          # ISO 卷标（ISO9660 规范：<=32 字节，大写）
 PUBLISHER = "SUMERU KERNEL LABS"
 
